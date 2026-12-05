@@ -26,6 +26,10 @@ router = APIRouter(prefix="/api/mq", tags=["Mq"])
 # 추천 결과 보관 시간 (요청 시점의 위치·최근 감정 기준 결과라 짧게 유지)
 RECO_TTL_SECONDS = 300
 
+# 감정 모델 라벨(기쁨/놀람/분노/불안/상처/슬픔) 중 긍정으로 보는 것.
+# AI 추천기(ai/recommender/recommender.py POSITIVE_LABELS)와 같은 기준이어야 한다.
+POSITIVE_EMOTION_LABELS = ("기쁨", "놀람")
+
 # 감정 분석 재발행(간이 outbox) 정책
 EMOTION_RETRY_DELAY = timedelta(minutes=5)   # 이 시간 동안 결과가 없으면 재발행 대상
 EMOTION_RETRY_WINDOW = timedelta(hours=24)   # 이 시간이 지나도 결과가 없으면 FAILED
@@ -427,30 +431,33 @@ def recommend_places(
         .all()
     ]
 
+    # posRatio: 장소의 "공개" 메모 중 긍정 감정 비율. 분석된 메모가 없으면 None을 보내
+    #           AI가 중립값(0.5)을 쓰게 한다 (0.0을 보내면 데이터 없는 장소가 불이익을 받는다).
+    # followedPositiveCount: 그 장소에 긍정 메모를 남긴 "팔로우한 작성자" 수 (AI 스키마 정의)
     place_signals = []
     for loc in locations:
-        memos_for_loc = db.query(model.MemoEntity).filter(model.MemoEntity.location_id == loc.location_id).all()
-        if not memos_for_loc:
-            pos_ratio = 0.0
-            followed_pos_count = 0
-        else:
-            total = 0
-            pos = 0
-            followed_pos_count = 0
-            for m in memos_for_loc:
-                emotions = db.query(model.EmotionEntity).filter(model.EmotionEntity.memo_id == m.memo_id).all()
-                for e in emotions:
-                    total += 1
-                    if e.emotion_label == "긍정":
-                        pos += 1
-                        if m.user_id in followed_user_ids:
-                            followed_pos_count += 1
-            pos_ratio = pos / total if total > 0 else 0.0
+        memos_for_loc = db.query(model.MemoEntity).filter(
+            model.MemoEntity.location_id == loc.location_id,
+            model.MemoEntity.is_public == True,
+        ).all()
+        total = 0
+        pos = 0
+        followed_pos_authors = set()
+        for m in memos_for_loc:
+            emotions = db.query(model.EmotionEntity).filter(model.EmotionEntity.memo_id == m.memo_id).all()
+            for e in emotions:
+                if not e.emotion_label:
+                    continue
+                total += 1
+                if e.emotion_label in POSITIVE_EMOTION_LABELS:
+                    pos += 1
+                    if m.user_id in followed_user_ids:
+                        followed_pos_authors.add(m.user_id)
 
         place_signals.append({
             "placeId": loc.location_id,
-            "posRatio": round(pos_ratio, 2),
-            "followedPositiveCount": followed_pos_count,
+            "posRatio": round(pos / total, 2) if total else None,
+            "followedPositiveCount": len(followed_pos_authors),
         })
 
     context = {
