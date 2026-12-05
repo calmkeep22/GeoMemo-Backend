@@ -11,7 +11,7 @@ from typing import Counter, Optional
 import boto3
 from fastapi import APIRouter, Depends
 import redis
-from sqlalchemy import or_
+from sqlalchemy import case, distinct, func, or_
 from sqlalchemy.orm import Session
 
 from core.deps import get_current_user
@@ -29,6 +29,9 @@ RECO_TTL_SECONDS = 300
 # 감정 모델 라벨(기쁨/놀람/분노/불안/상처/슬픔) 중 긍정으로 보는 것.
 # AI 추천기(ai/recommender/recommender.py POSITIVE_LABELS)와 같은 기준이어야 한다.
 POSITIVE_EMOTION_LABELS = ("기쁨", "놀람")
+
+# 추천 후보 장소 상한 (반경 안 장소가 아무리 많아도 메시지 크기·AI 처리 시간이 일정하도록)
+RECO_MAX_CANDIDATES = 100
 
 # 감정 분석 재발행(간이 outbox) 정책
 EMOTION_RETRY_DELAY = timedelta(minutes=5)   # 이 시간 동안 결과가 없으면 재발행 대상
@@ -363,22 +366,29 @@ def recommend_places(
     db: Session = Depends(get_db),
     current_user=Depends(get_current_user),
 ):
+    # 데이터 양과 상관없이 쿼리 수가 일정하도록(N+1 제거) 집계는 모두 GROUP BY 한 번으로 한다.
+    uid = current_user.user_id
     lat_min, lat_max = user_latitude - 0.05, user_latitude + 0.05
     lon_min, lon_max = user_longitude - 0.05, user_longitude + 0.05
 
-    memos = (
-        db.query(model.MemoEntity)
-        .join(model.LocationEntity, model.MemoEntity.location_id == model.LocationEntity.location_id)
-        .filter(
-            model.LocationEntity.latitude.between(lat_min, lat_max),
-            model.LocationEntity.longitude.between(lon_min, lon_max),
-            model.MemoEntity.is_public == True
+    # 후보: 반경 안에서 공개 메모가 있는 장소. 메모가 많은 장소부터 최대 RECO_MAX_CANDIDATES개
+    memo_count = func.count(model.MemoEntity.memo_id)
+    locations = [
+        loc for loc, _ in (
+            db.query(model.LocationEntity, memo_count)
+            .join(model.MemoEntity, model.MemoEntity.location_id == model.LocationEntity.location_id)
+            .filter(
+                model.LocationEntity.latitude.between(lat_min, lat_max),
+                model.LocationEntity.longitude.between(lon_min, lon_max),
+                model.MemoEntity.is_public == True,
+            )
+            .group_by(model.LocationEntity.location_id)
+            .order_by(memo_count.desc(), model.LocationEntity.location_id)
+            .limit(RECO_MAX_CANDIDATES)
+            .all()
         )
-        .all()
-    )
-
-    location_ids = list({m.location_id for m in memos if m.location_id is not None})
-    locations = db.query(model.LocationEntity).filter(model.LocationEntity.location_id.in_(location_ids)).all()
+    ]
+    location_ids = [loc.location_id for loc in locations]
 
     candidates = [
         {
@@ -392,72 +402,90 @@ def recommend_places(
     ]
 
     # ── context ──
-    recent_memo = (
-        db.query(model.MemoEntity)
-        .filter(model.MemoEntity.user_id == current_user.user_id)
-        .order_by(model.MemoEntity.createdAt.desc())
-        .first()
+    # 최근 메모의 감정 (메모 1건 + 감정 조회를 한 번에)
+    recent_memo_id = (
+        db.query(model.MemoEntity.memo_id)
+        .filter(model.MemoEntity.user_id == uid)
+        .order_by(model.MemoEntity.createdAt.desc(), model.MemoEntity.memo_id.desc())
+        .limit(1)
+        .scalar_subquery()
     )
-    recent_emotion = None
-    if recent_memo:
-        emotions = (
-            db.query(model.EmotionEntity)
-            .filter(model.EmotionEntity.memo_id == recent_memo.memo_id)
-            .all()
-        )
-        recent_emotion = [{"label": e.emotion_label, "score": e.emotion_score} for e in emotions]
+    recent_emotion = [
+        {"label": label, "score": score}
+        for label, score in db.query(model.EmotionEntity.emotion_label, model.EmotionEntity.emotion_score)
+        .filter(model.EmotionEntity.memo_id == recent_memo_id)
+        .all()
+    ] or None
 
-    user_memos = (
-        db.query(model.MemoEntity)
-        .join(model.LocationEntity, model.MemoEntity.location_id == model.LocationEntity.location_id)
-        .filter(model.MemoEntity.user_id == current_user.user_id)
+    # 내가 메모를 남긴 장소 카테고리 분포
+    fav_categories = dict(
+        db.query(model.LocationEntity.category, func.count(model.MemoEntity.memo_id))
+        .join(model.MemoEntity, model.MemoEntity.location_id == model.LocationEntity.location_id)
+        .filter(model.MemoEntity.user_id == uid, model.LocationEntity.category.isnot(None))
+        .group_by(model.LocationEntity.category)
         .all()
     )
-    fav_categories = dict(Counter([m.location.category for m in user_memos if m.location and m.location.category]))
 
     scrap_place_ids = [
-        s.memo.location_id
-        for s in db.query(model.MemoScrapEntity)
-        .join(model.MemoEntity, model.MemoScrapEntity.memo_id == model.MemoEntity.memo_id)
-        .filter(model.MemoScrapEntity.user_id == current_user.user_id)
+        location_id for (location_id,) in
+        db.query(model.MemoEntity.location_id)
+        .join(model.MemoScrapEntity, model.MemoScrapEntity.memo_id == model.MemoEntity.memo_id)
+        .filter(model.MemoScrapEntity.user_id == uid)
+        .distinct()
         .all()
-        if s.memo and s.memo.location_id
     ]
 
     followed_user_ids = [
-        f.following_id
-        for f in db.query(model.FollowEntity)
-        .filter(model.FollowEntity.follower_id == current_user.user_id, model.FollowEntity.is_approved == True)
+        following_id for (following_id,) in
+        db.query(model.FollowEntity.following_id)
+        .filter(model.FollowEntity.follower_id == uid, model.FollowEntity.is_approved == True)
         .all()
     ]
 
-    # posRatio: 장소의 "공개" 메모 중 긍정 감정 비율. 분석된 메모가 없으면 None을 보내
+    # posRatio: 장소의 "공개" 메모 감정 중 긍정 비율. 분석된 감정이 없으면 None을 보내
     #           AI가 중립값(0.5)을 쓰게 한다 (0.0을 보내면 데이터 없는 장소가 불이익을 받는다).
     # followedPositiveCount: 그 장소에 긍정 메모를 남긴 "팔로우한 작성자" 수 (AI 스키마 정의)
-    place_signals = []
-    for loc in locations:
-        memos_for_loc = db.query(model.MemoEntity).filter(
-            model.MemoEntity.location_id == loc.location_id,
-            model.MemoEntity.is_public == True,
-        ).all()
-        total = 0
-        pos = 0
-        followed_pos_authors = set()
-        for m in memos_for_loc:
-            emotions = db.query(model.EmotionEntity).filter(model.EmotionEntity.memo_id == m.memo_id).all()
-            for e in emotions:
-                if not e.emotion_label:
-                    continue
-                total += 1
-                if e.emotion_label in POSITIVE_EMOTION_LABELS:
-                    pos += 1
-                    if m.user_id in followed_user_ids:
-                        followed_pos_authors.add(m.user_id)
+    is_positive = model.EmotionEntity.emotion_label.in_(POSITIVE_EMOTION_LABELS)
+    ratio_rows, followed_rows = [], []
+    if location_ids:
+        ratio_rows = (
+            db.query(
+                model.MemoEntity.location_id,
+                func.count(model.EmotionEntity.emotion_id),
+                func.sum(case((is_positive, 1), else_=0)),
+            )
+            .join(model.EmotionEntity, model.EmotionEntity.memo_id == model.MemoEntity.memo_id)
+            .filter(
+                model.MemoEntity.location_id.in_(location_ids),
+                model.MemoEntity.is_public == True,
+                model.EmotionEntity.emotion_label.isnot(None),
+            )
+            .group_by(model.MemoEntity.location_id)
+            .all()
+        )
+        if followed_user_ids:
+            followed_rows = (
+                db.query(model.MemoEntity.location_id, func.count(distinct(model.MemoEntity.user_id)))
+                .join(model.EmotionEntity, model.EmotionEntity.memo_id == model.MemoEntity.memo_id)
+                .filter(
+                    model.MemoEntity.location_id.in_(location_ids),
+                    model.MemoEntity.is_public == True,
+                    model.MemoEntity.user_id.in_(followed_user_ids),
+                    is_positive,
+                )
+                .group_by(model.MemoEntity.location_id)
+                .all()
+            )
+    ratios = {lid: (int(total), int(pos or 0)) for lid, total, pos in ratio_rows}
+    followed_pos = {lid: int(n) for lid, n in followed_rows}
 
+    place_signals = []
+    for lid in location_ids:
+        total, pos = ratios.get(lid, (0, 0))
         place_signals.append({
-            "placeId": loc.location_id,
+            "placeId": lid,
             "posRatio": round(pos / total, 2) if total else None,
-            "followedPositiveCount": len(followed_pos_authors),
+            "followedPositiveCount": followed_pos.get(lid, 0),
         })
 
     context = {

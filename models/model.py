@@ -2,7 +2,7 @@ import enum
 from sqlalchemy import Enum
 from sqlalchemy import (
     Column, Integer, String, Float, Text, Boolean,
-    DateTime, ForeignKey, Double
+    DateTime, ForeignKey, Double, Index
 )
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
@@ -65,6 +65,10 @@ class LocationEntity(Base):
 
     memos = relationship("MemoEntity", back_populates="location", cascade="all, delete-orphan", passive_deletes=True)
 
+    __table_args__ = (
+        Index("ix_location_lat_lng", "latitude", "longitude"),  # 추천 반경(위경도 박스) 검색
+    )
+
 
 class MemoScrapEntity(Base):
     __tablename__ = "MemoScrapEntity"
@@ -111,6 +115,12 @@ class MemoEntity(Base):
     emotions = relationship("EmotionEntity", back_populates="memo", cascade="all, delete-orphan", passive_deletes=True)
     memo_scraps = relationship("MemoScrapEntity", back_populates="memo", cascade="all, delete-orphan", passive_deletes=True)
     photos = relationship("PhotoEntity", back_populates="memo", cascade="all, delete-orphan", passive_deletes=True)
+
+    # 기존 DB에는 db/migrations/001_query_indexes.sql 로 적용한다
+    __table_args__ = (
+        Index("ix_memo_user_created", "user_id", "createdAt"),        # 최근 메모, 주간 인사이트 집계
+        Index("ix_memo_location_public", "location_id", "is_public"),  # 추천 후보·장소 감정 집계
+    )
 
 
 class PhotoEntity(Base):
