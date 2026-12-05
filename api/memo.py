@@ -1,10 +1,9 @@
-import os
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from typing import List
 
 from core.deps import get_current_user
-from core.mq import _publish
+from core.mq import emotion_status, request_emotion_analysis
 from exception.exception import ErrorCode, OperatedException
 from models import model
 from schemas.memo import CreateMemoRequest, LocationSchema, MemoListSchema, MemoSchema, MemoScrapSchema, UpdateMemoRequest, UserSchema
@@ -15,7 +14,7 @@ from crud.memo import (
     update_memo_with_photos, get_all_memo
 )
 from db.database import get_db
-EMOTION_REQ_QUEUE_URL = os.getenv("EMOTION_REQ_QUEUE_URL")
+
 router = APIRouter(prefix="/api/memo", tags=["Memo"])
 
 @router.post("/", response_model=APIResponse[int])
@@ -29,15 +28,9 @@ async def create_memo_api(
         user_id=current_user.user_id,
         memo_create=memo_create,
     )
-    try:
-        payload = {"userId": current_user.user_id, "memoId": memo.memo_id, "content": memo.content}
-        _publish(EMOTION_REQ_QUEUE_URL, payload)
-    except Exception as e:
-        raise OperatedException(
-            status_code=500,
-            error_code=ErrorCode.UNEXPECTED_ERROR,
-            detail=f"예상치 못한 오류 발생: {str(e)}"
-        )
+    # 메모는 이미 커밋됨. 발행이 실패해도 메모 저장은 성공으로 응답하고,
+    # 감정 결과가 없는 메모는 relay(republish_pending_emotions)가 다시 발행한다.
+    request_emotion_analysis(memo)
     return APIResponse(success=True, data=memo.memo_id)
 
 
@@ -60,7 +53,34 @@ async def update_memo_api(
         memo_id = memo_id,
         memo_update=memo_update,
     )
+    # 내용이 바뀌면 crud에서 기존 감정 결과를 지운다 → 다시 분석 요청
+    if not memo.emotions:
+        request_emotion_analysis(memo)
     return APIResponse(success=True, data=memo.memo_id)
+
+
+@router.get("/{memo_id}/emotion")
+def memo_emotion(
+    memo_id: int,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    """감정 분석 결과 조회 (작성자 본인만). 클라이언트는 PENDING이면 잠시 후 다시 조회한다."""
+    memo = db.query(model.MemoEntity).filter_by(memo_id=memo_id).first()
+    if not memo or memo.user_id != current_user.user_id:
+        raise OperatedException(
+            status_code=404,
+            error_code=ErrorCode.MEMO_NOT_FOUND,
+            detail="해당 메모를 찾을 수 없습니다."
+        )
+    emotion = db.query(model.EmotionEntity).filter_by(memo_id=memo_id).first()
+    status = emotion_status(memo, emotion)
+    return APIResponse(success=True, data={
+        "memoId": memo_id,
+        "status": status,  # PENDING | DONE | FAILED
+        "label": emotion.emotion_label if status == "DONE" else None,
+        "score": emotion.emotion_score if status == "DONE" else None,
+    })
 
 
 @router.get("/all",response_model = APIResponse[List[MemoListSchema]])

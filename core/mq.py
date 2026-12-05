@@ -1,22 +1,35 @@
-# main.py
-import asyncio
+# core/mq.py
 import json
+import logging
 import os
 import threading
+import time
 import uuid
+from datetime import datetime, timedelta
 from typing import Counter, Optional
 
 import boto3
 from fastapi import APIRouter, Depends
 import redis
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from core.deps import get_current_user
-from db.database import get_db
+from db.database import SessionLocal, get_db
 from exception.exception import ErrorCode, OperatedException
 from models import model
 
+log = logging.getLogger("geomemo.mq")
+
 router = APIRouter(prefix="/api/mq", tags=["Mq"])
+
+# 추천 결과 보관 시간 (요청 시점의 위치·최근 감정 기준 결과라 짧게 유지)
+RECO_TTL_SECONDS = 300
+
+# 감정 분석 재발행(간이 outbox) 정책
+EMOTION_RETRY_DELAY = timedelta(minutes=5)   # 이 시간 동안 결과가 없으면 재발행 대상
+EMOTION_RETRY_WINDOW = timedelta(hours=24)   # 이 시간이 지나도 결과가 없으면 FAILED
+EMOTION_MAX_REPUBLISH = 3                    # 메모당 최대 재발행 횟수
 
 # ── ENV (SQS & Redis) ─────────────────────────────────────────────────────────
 AWS_REGION = os.getenv("AWS_REGION", "ap-northeast-2")
@@ -50,41 +63,145 @@ sqs_client = boto3.client(
 )
 
 # ── SQS 유틸 ────────────────────────────────────────────────────────────────
-def _publish(queue_url: str, message: dict):
-    sqs_client.send_message(
-        QueueUrl=queue_url,
-        MessageBody=json.dumps(message)
-    )
+def _publish(queue_url: str, message: dict, attributes: Optional[dict] = None):
+    """SQS로 발행. 실패 시 예외를 그대로 올려 호출부가 처리 방식을 정한다.
+    (boto3 기본 재시도 이후에도 실패한 경우)"""
+    kwargs = {"QueueUrl": queue_url, "MessageBody": json.dumps(message, ensure_ascii=False)}
+    if attributes:
+        kwargs["MessageAttributes"] = {
+            k: {"DataType": "String", "StringValue": str(v)} for k, v in attributes.items()
+        }
+    sqs_client.send_message(**kwargs)
+
+
+# ── 감정 분석 요청 ───────────────────────────────────────────────────────────
+def request_emotion_analysis(memo: model.MemoEntity) -> bool:
+    """감정 분석 요청을 발행한다. 실패해도 메모 저장은 이미 끝났으므로 예외를 올리지 않는다.
+    발행에 실패한 메모는 republish_pending_emotions()가 다시 발행한다."""
+    payload = {"userId": memo.user_id, "memoId": memo.memo_id, "content": memo.content}
+    try:
+        _publish(EMOTION_REQ_QUEUE_URL, payload)
+        return True
+    except Exception:
+        log.exception("[emotion] publish failed memo_id=%s (relay will retry)", memo.memo_id)
+        return False
+
+
+def republish_pending_emotions():
+    """간이 outbox relay.
+    결과가 없는 메모(감정 행이 없거나 라벨이 비어 있음)를 찾아 다시 발행한다.
+    - 발행 자체가 실패한 경우, 워커가 처리 중 메시지를 버린 경우를 모두 복구한다.
+    - AI 워커는 memo_id 기준 UPDATE→INSERT라 중복 발행돼도 결과는 한 건만 남는다(멱등).
+    - 메모당 재발행 횟수는 Redis 카운터로 EMOTION_MAX_REPUBLISH회로 제한한다."""
+    now = datetime.utcnow()  # MemoEntity의 createdAt/updatedAt은 utcnow로 저장된다
+    with SessionLocal() as db:
+        memos = (
+            db.query(model.MemoEntity)
+            .outerjoin(model.EmotionEntity, model.EmotionEntity.memo_id == model.MemoEntity.memo_id)
+            .filter(
+                or_(model.EmotionEntity.emotion_id.is_(None), model.EmotionEntity.emotion_label.is_(None)),
+                model.MemoEntity.updatedAt.between(now - EMOTION_RETRY_WINDOW, now - EMOTION_RETRY_DELAY),
+            )
+            .limit(100)
+            .all()
+        )
+        for memo in memos:
+            retry_key = f"emotion:retry:{memo.memo_id}"
+            try:
+                attempts = redis_client.incr(retry_key)
+                if attempts == 1:
+                    redis_client.expire(retry_key, int(EMOTION_RETRY_WINDOW.total_seconds()))
+                if attempts > EMOTION_MAX_REPUBLISH:
+                    continue
+            except redis.exceptions.RedisError:
+                log.warning("[emotion] retry counter unavailable; republishing memo_id=%s", memo.memo_id)
+            request_emotion_analysis(memo)
+
+
+def emotion_status(memo: model.MemoEntity, emotion: Optional[model.EmotionEntity]) -> str:
+    if emotion is not None and emotion.emotion_label:
+        return "DONE"
+    updated = memo.updatedAt or memo.createdAt
+    if updated is not None and updated.tzinfo is not None:
+        updated = updated.replace(tzinfo=None)
+    if updated is not None and updated < datetime.utcnow() - EMOTION_RETRY_WINDOW:
+        return "FAILED"
+    return "PENDING"
+
 
 # ── 추천 응답 컨슈머 (SQS poll, reco.res만) ─────────────────────────────────
+def _reco_key(request_id: str) -> str:
+    return f"reco:req:{request_id}"
+
+
+def _handle_reco_response(msg: dict) -> bool:
+    """reco.res 메시지 1건 처리. True면 큐에서 삭제, False/예외면 남겨서 재전달받는다."""
+    try:
+        data = json.loads(msg["Body"])
+    except (KeyError, ValueError):
+        log.error("[reco] invalid response body -> drop")
+        return True
+
+    attrs = msg.get("MessageAttributes") or {}
+    request_id = data.get("requestId") or (attrs.get("correlation_id") or {}).get("StringValue")
+    if not request_id:
+        log.warning("[reco] response without requestId/correlation_id -> drop")
+        return True
+
+    key = _reco_key(request_id)
+    raw = redis_client.get(key)  # RedisError는 위로 올려 메시지를 지우지 않는다
+    if raw is None:
+        # TTL이 지난 요청이거나 이 서버가 만든 요청이 아님
+        log.info("[reco] stale or unknown requestId=%s -> drop", request_id)
+        return True
+
+    pending = json.loads(raw)
+    if str(pending.get("userId")) != str(data.get("userId")):
+        log.warning("[reco] userId mismatch for requestId=%s -> drop", request_id)
+        return True
+
+    record = {
+        "status": "DONE" if data.get("status") == "ok" else "FAILED",
+        "userId": pending.get("userId"),
+        "items": data.get("items") or [],
+        "meta": data.get("meta"),
+    }
+    redis_client.setex(key, RECO_TTL_SECONDS, json.dumps(record, ensure_ascii=False))
+    return True
+
+
 def _consume_reco_responses():
     while True:
-        resp = sqs_client.receive_message(
-            QueueUrl=RECO_RES_QUEUE_URL,
-            MaxNumberOfMessages=10,
-            WaitTimeSeconds=20
-        )
-        messages = resp.get("Messages", [])
-        for msg in messages:
+        try:
+            resp = sqs_client.receive_message(
+                QueueUrl=RECO_RES_QUEUE_URL,
+                MaxNumberOfMessages=10,
+                WaitTimeSeconds=20,
+                MessageAttributeNames=["All"],
+            )
+        except Exception:
+            log.exception("[reco] receive failed; retry")
+            time.sleep(1.0)
+            continue
+
+        for msg in resp.get("Messages", []):
             try:
-                data = json.loads(msg["Body"])
-                user_id = data.get("userId")
-                if user_id:
-                    redis_client.setex(f"reco:{user_id}", 300, json.dumps(data))
-            finally:
-                # 메시지 삭제
-                sqs_client.delete_message(
-                    QueueUrl=RECO_RES_QUEUE_URL,
-                    ReceiptHandle=msg["ReceiptHandle"]
-                )
+                done = _handle_reco_response(msg)
+            except Exception:
+                # Redis 장애 등: 지우지 않으면 visibility timeout 뒤 다시 받는다
+                log.exception("[reco] handling failed; will be redelivered")
+                continue
+            if done:
+                try:
+                    sqs_client.delete_message(QueueUrl=RECO_RES_QUEUE_URL, ReceiptHandle=msg["ReceiptHandle"])
+                except Exception:
+                    log.exception("[reco] delete failed; message may be redelivered")
 
 def consume_messages():
     threading.Thread(target=_consume_reco_responses, daemon=True).start()
 
 
 # ── 인사이트 생성 / 상태 조회 ──────────────────────────────────────────────────
-from datetime import datetime, timedelta
-
 def create_insight_for_user(user_id: int, db: Session):
     now = datetime.now()
     start = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -123,13 +240,13 @@ def create_insight_for_user(user_id: int, db: Session):
 
 
 @router.get("/insights/{user_id}")
-def get_insight_status(user_id: int, db: Session = Depends(get_db)):
-    user = db.query(model.UserEntity).filter(model.UserEntity.user_id == user_id).first()
-    if not user:
+def get_insight_status(user_id: int, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    # 감정 통계는 본인만 조회 가능 (기존 경로는 프론트 호환을 위해 유지)
+    if user_id != current_user.user_id:
         raise OperatedException(
-            status_code=404,
-            error_code=ErrorCode.USER_NOT_FOUND,
-            detail="해당 사용자가 없습니다."
+            status_code=403,
+            error_code=ErrorCode.DENIED_PERMISSION,
+            detail="본인의 인사이트만 조회할 수 있습니다."
         )
 
     now = datetime.now()
@@ -278,19 +395,47 @@ def recommend_places(
         "placeSignals": place_signals,
     }
 
-    corr_id = str(uuid.uuid4())
+    request_id = str(uuid.uuid4())
     payload = {
+        "requestId": request_id,
         "userId": current_user.user_id,
         "top": top,
         "candidates": candidates,
         "context": context,
         "debug": True
     }
-    _publish(RECO_REQ_QUEUE_URL, payload)
+
+    # 1) 발행 전에 PENDING을 먼저 기록해 두어야 응답이 아주 빨리 와도 매칭할 수 있다
+    key = _reco_key(request_id)
+    try:
+        redis_client.setex(key, RECO_TTL_SECONDS,
+                           json.dumps({"status": "PENDING", "userId": current_user.user_id}))
+    except redis.exceptions.RedisError:
+        log.exception("[reco] redis unavailable")
+        raise OperatedException(
+            status_code=503,
+            error_code=ErrorCode.CONNECTION_ERROR,
+            detail="추천 요청을 처리할 수 없습니다. 잠시 후 다시 시도해주세요."
+        )
+
+    # 2) requestId를 본문과 correlation_id 속성 양쪽에 실어 AI 워커가 응답에 되돌려주게 한다
+    try:
+        _publish(RECO_REQ_QUEUE_URL, payload, attributes={"correlation_id": request_id})
+    except Exception:
+        log.exception("[reco] publish failed requestId=%s", request_id)
+        try:
+            redis_client.delete(key)
+        except redis.exceptions.RedisError:
+            pass
+        raise OperatedException(
+            status_code=503,
+            error_code=ErrorCode.CONNECTION_ERROR,
+            detail="추천 요청을 처리할 수 없습니다. 잠시 후 다시 시도해주세요."
+        )
 
     return {
-        "requestId": corr_id,
-        "queued": True,
+        "requestId": request_id,
+        "status": "PENDING",
         "candidateCount": len(candidates)
     }
 
@@ -298,46 +443,48 @@ def recommend_places(
 # ── 감정 분석 API ───────────────────────────────────────────────────────────
 @router.post("/emotion_analysis/{memo_id}")
 def emotion_analysis(memo_id: int, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    """수동 재요청용. 메모 작성 시에는 자동으로 발행된다."""
     memo = db.query(model.MemoEntity).filter_by(memo_id=memo_id).first()
-    if not memo:
+    if not memo or memo.user_id != current_user.user_id:
         raise OperatedException(
             status_code=404,
             error_code=ErrorCode.MEMO_NOT_FOUND,
             detail="해당 메모를 찾을 수 없습니다."
         )
-    try:
-        payload = {"userId": current_user.user_id, "memoId": memo.memo_id, "content": memo.content}
-        _publish(EMOTION_REQ_QUEUE_URL, payload)
-        return {"memo_id": memo.memo_id, "queued": True}
-    except Exception as e:
+    if not request_emotion_analysis(memo):
         raise OperatedException(
-            status_code=500,
-            error_code=ErrorCode.UNEXPECTED_ERROR,
-            detail=f"예상치 못한 오류 발생: {str(e)}"
-        )
-
-
-# ── 추천 결과 조회 API ───────────────────────────────────────────────────────
-@router.get("/recommendations/{user_id}")
-def get_recommendations(user_id: int):
-    try:
-        result = redis_client.get(f"reco:{user_id}")
-        if not result:
-            raise OperatedException(
-                status_code=404,
-                error_code=ErrorCode.MEMO_NOT_FOUND,
-                detail="추천 결과가 아직 없습니다."
-            )
-        return json.loads(result)
-    except redis.exceptions.RedisError as e:
-        raise OperatedException(
-            status_code=500,
+            status_code=503,
             error_code=ErrorCode.CONNECTION_ERROR,
-            detail=f"Redis 오류 발생: {str(e)}"
+            detail="감정 분석 요청에 실패했습니다. 잠시 후 자동으로 다시 시도됩니다."
         )
-    except Exception as e:
+    return {"memo_id": memo.memo_id, "queued": True}
+
+
+# ── 추천 결과 조회 API (requestId 기준 폴링) ─────────────────────────────────
+@router.get("/recommendations/{request_id}")
+def get_recommendations(request_id: str, current_user=Depends(get_current_user)):
+    try:
+        raw = redis_client.get(_reco_key(request_id))
+    except redis.exceptions.RedisError:
+        log.exception("[reco] redis unavailable")
         raise OperatedException(
-            status_code=500,
-            error_code=ErrorCode.UNEXPECTED_ERROR,
-            detail=f"예상치 못한 오류 발생: {str(e)}"
+            status_code=503,
+            error_code=ErrorCode.CONNECTION_ERROR,
+            detail="추천 결과를 조회할 수 없습니다. 잠시 후 다시 시도해주세요."
         )
+
+    record = json.loads(raw) if raw else None
+    # 남의 요청은 존재 여부도 드러내지 않도록 404로 통일
+    if record is None or str(record.get("userId")) != str(current_user.user_id):
+        raise OperatedException(
+            status_code=404,
+            error_code=ErrorCode.RECOMMENDATION_NOT_FOUND,
+            detail="추천 요청이 없거나 만료되었습니다."
+        )
+
+    return {
+        "requestId": request_id,
+        "status": record.get("status"),   # PENDING | DONE | FAILED
+        "items": record.get("items", []),
+        "meta": record.get("meta"),
+    }

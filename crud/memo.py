@@ -151,6 +151,12 @@ def update_memo_with_photos(
         )
     # 2️⃣ DB 작업만 try-except로 감싸기
     try:
+        # 내용이 바뀌면 이전 감정 결과는 더 이상 유효하지 않으므로 같은 트랜잭션에서 삭제
+        if memo.content != memo_update.content:
+            db.query(model.EmotionEntity).filter(
+                model.EmotionEntity.memo_id == memo_id
+            ).delete(synchronize_session=False)
+
         # 메모 수정
         memo.content = memo_update.content
         memo.title = memo_update.title

@@ -17,7 +17,9 @@ scheduler = BackgroundScheduler()
 async def lifespan(app: FastAPI):
     # 서버 시작 시
     threading.Thread(target=mq.consume_messages, daemon=True).start()
-    scheduler.add_job(daily_job, "interval", hours=24)  # 1분마다 실행
+    scheduler.add_job(daily_job, "interval", hours=24)
+    # 감정 분석 결과가 없는 메모 재발행 (간이 outbox relay)
+    scheduler.add_job(mq.republish_pending_emotions, "interval", minutes=5)
 
  # 테스트용 10초 간격
     scheduler.start()
