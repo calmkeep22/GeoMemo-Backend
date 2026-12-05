@@ -1,0 +1,12 @@
+# 통합 테스트에서 AI 워커(감정·인사이트·추천)를 돌리기 위한 최소 의존성.
+# torch/transformers는 넣지 않는다: 감정 모델은 fake_emotion_worker.py 가 대체한다.
+aioboto3
+aiomysql
+pymysql
+SQLAlchemy>=2.0.30
+greenlet
+openai
+python-dotenv
+pydantic>=2.7,<3.0
+fastapi
+redis

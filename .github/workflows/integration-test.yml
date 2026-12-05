@@ -1,0 +1,84 @@
+name: Integration Tests
+
+# 백엔드 + AI 워커를 실제로 띄우고 MySQL / Redis / ElasticMQ(SQS 호환)로 흐름 전체를 검증한다.
+on:
+  push:
+    branches-ignore: [dev]   # dev 는 배포 워크플로가 돈다. PR 로 dev 에 들어오기 전에 여기서 검증
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      ai_ref:
+        description: "GeoMemo-AI 브랜치"
+        required: false
+
+concurrency:
+  group: integration-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      AI_REPOSITORY: ${{ vars.AI_REPOSITORY || 'calmkeep22/GeoMemo-AI' }}
+      AI_REF: ${{ inputs.ai_ref || vars.AI_REF || 'refactor-worker-reliability' }}
+
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: itestpw
+          MYSQL_DATABASE: geomemo
+        ports: ["3317:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pitestpw"
+          --health-interval=5s --health-timeout=5s --health-retries=30
+      redis:
+        image: redis:7-alpine
+        ports: ["6390:6379"]
+      sqs:
+        image: softwaremill/elasticmq-native:latest
+        ports: ["9324:9324"]
+
+    steps:
+      - name: Checkout backend
+        uses: actions/checkout@v4
+
+      - name: Checkout AI workers
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.AI_REPOSITORY }}
+          ref: ${{ env.AI_REF }}
+          path: _ai
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            tests/integration/requirements-ai.txt
+
+      - name: Install backend
+        run: |
+          python -m venv .venv-backend
+          .venv-backend/bin/pip install -r requirements.txt pytest
+
+      - name: Install AI workers (모델 대신 가짜 추론 사용, torch 미설치)
+        run: |
+          python -m venv .venv-ai
+          .venv-ai/bin/pip install -r tests/integration/requirements-ai.txt
+
+      - name: Run integration tests
+        env:
+          AI_DIR: ${{ github.workspace }}/_ai
+          AI_PYTHON: ${{ github.workspace }}/.venv-ai/bin/python
+          ITEST_LOG_DIR: ${{ github.workspace }}/itest-logs
+        run: .venv-backend/bin/python -m pytest tests/integration -v -p no:cacheprovider
+
+      - name: Upload service logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-logs
+          path: itest-logs/

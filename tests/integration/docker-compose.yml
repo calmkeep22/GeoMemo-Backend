@@ -1,0 +1,23 @@
+# 통합 테스트용 인프라: MySQL, Redis, ElasticMQ(SQS 호환)
+#   docker compose -f tests/integration/docker-compose.yml up -d
+# 로컬에서 자주 쓰는 3306/6379 포트와 겹치지 않게 3317/6390 을 쓴다.
+services:
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: itestpw
+      MYSQL_DATABASE: geomemo
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
+    ports: ["3317:3306"]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-pitestpw"]
+      interval: 5s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    ports: ["6390:6379"]
+
+  sqs:
+    image: softwaremill/elasticmq-native:latest
+    ports: ["9324:9324"]
