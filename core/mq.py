@@ -5,7 +5,7 @@ import os
 import threading
 import time
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Counter, Optional
 
 import boto3
@@ -45,21 +45,34 @@ REDIS_PASSWORD = os.getenv("REDIS_PASSWORD")
 if not all([EMOTION_REQ_QUEUE_URL, INSIGHT_REQ_QUEUE_URL, RECO_REQ_QUEUE_URL, RECO_RES_QUEUE_URL]):
     raise RuntimeError("모든 SQS 큐 URL이 필요합니다.")
 
+def _env_flag(name: str, default: bool) -> bool:
+    v = os.getenv(name)
+    return default if v is None else v.strip().lower() in ("1", "true", "yes", "on")
+
+# TLS는 기본으로 켜고 서버 인증서도 검증한다 (기존: ssl_cert_reqs=None → 검증 안 함, 중간자 공격에 취약)
+# 로컬 개발용 Redis처럼 TLS가 없는 경우에만 REDIS_SSL=false로 끈다.
+REDIS_SSL = _env_flag("REDIS_SSL", True)
 redis_client = redis.Redis(
     host=REDIS_HOST,
-    port=6379,
+    port=int(os.getenv("REDIS_PORT", "6379")),
     db=0,
     username=REDIS_USER,
     password=REDIS_PASSWORD,
-    ssl=True,
-    ssl_cert_reqs=None
+    ssl=REDIS_SSL,
+    ssl_cert_reqs="required" if REDIS_SSL else None,
+    ssl_check_hostname=REDIS_SSL,
+    ssl_ca_certs=os.getenv("REDIS_CA_CERTS"),  # 사설 CA를 쓸 때만 지정, 없으면 시스템 CA 사용
 )
+
+# 추천 점수 분해(reason)를 응답에 싣는 디버그 모드. 운영에서는 끈다.
+RECO_DEBUG = _env_flag("RECO_DEBUG", False)
 
 sqs_client = boto3.client(
     "sqs",
     region_name=AWS_REGION,
     aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID"),
     aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY"),
+    endpoint_url=os.getenv("SQS_ENDPOINT_URL") or None,  # 로컬 테스트용 SQS 호환 서버(ElasticMQ 등)
 )
 
 # ── SQS 유틸 ────────────────────────────────────────────────────────────────
@@ -202,20 +215,69 @@ def consume_messages():
 
 
 # ── 인사이트 생성 / 상태 조회 ──────────────────────────────────────────────────
-def create_insight_for_user(user_id: int, db: Session):
-    now = datetime.now()
-    start = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
-    end   = (start + timedelta(days=6)).replace(hour=23, minute=59, second=59, microsecond=999999)
+# 주 경계는 한국 시간 월요일 00:00 기준. 메모 시각은 utcnow(naive)로 저장되므로 UTC naive로 변환해 비교한다.
+KST = timezone(timedelta(hours=9))  # 한국은 서머타임이 없어 고정 오프셋으로 충분
+INSIGHT_PENDING_STALE = timedelta(hours=6)  # 이 시간 넘게 PENDING이면 유실로 보고 다시 생성
 
-    insight = model.InsightEntity(user_id=user_id, content="인사이트가 생성되는중이에요", status=model.InsightStatus.PENDING)
-    db.add(insight)
-    db.commit()
-    db.refresh(insight)
+
+def _week_start_utc(at_utc: datetime) -> datetime:
+    """at_utc(UTC naive)가 속한 주의 월요일 00:00(KST)을 UTC naive로 반환"""
+    kst = at_utc.replace(tzinfo=timezone.utc).astimezone(KST)
+    monday = (kst - timedelta(days=kst.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+    return monday.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def _insight_target_week(created_at_utc: datetime):
+    """인사이트는 생성 시점 기준 '지난주'를 요약한다. [start, end) 반환"""
+    end = _week_start_utc(created_at_utc)
+    return end - timedelta(days=7), end
+
+
+def _naive_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    if dt is not None and dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def create_insight_for_user(user_id: int, db: Session, now_utc: Optional[datetime] = None):
+    """지난주 인사이트를 요청한다. 매일 실행해도 안전하도록 중복을 막는다.
+    - 이번 주에 이미 DONE이 있거나, 최근 PENDING/PROCESSING이 진행 중이면 건너뜀
+    - 지난주 메모가 없으면 GPT 비용을 쓰지 않도록 건너뜀
+    - 발행 실패 시 FAILED로 표시 → 다음 실행 때 다시 시도
+    """
+    now_utc = now_utc or datetime.utcnow()
+    this_week = _week_start_utc(now_utc)
+    start, end = _insight_target_week(now_utc)
+
+    recent = (
+        db.query(model.InsightEntity)
+        .filter(model.InsightEntity.user_id == user_id, model.InsightEntity.createdAt >= this_week)
+        .all()
+    )
+    for ins in recent:
+        if ins.status == model.InsightStatus.DONE:
+            return None
+        if ins.status in (model.InsightStatus.PENDING, model.InsightStatus.PROCESSING) \
+                and _naive_utc(ins.createdAt) > now_utc - INSIGHT_PENDING_STALE:
+            return None
 
     memos = db.query(model.MemoEntity).filter(
         model.MemoEntity.user_id == user_id,
-        model.MemoEntity.createdAt.between(start, end)
+        model.MemoEntity.createdAt >= start,
+        model.MemoEntity.createdAt < end,
     ).all()
+    if not memos:
+        return None
+
+    insight = model.InsightEntity(
+        user_id=user_id,
+        content="인사이트가 생성되는중이에요",
+        status=model.InsightStatus.PENDING,
+        createdAt=now_utc,  # 주 계산 기준을 메모와 같은 UTC로 맞춘다 (server_default는 DB 시간대에 의존)
+    )
+    db.add(insight)
+    db.commit()
+    db.refresh(insight)
 
     memo_ids = [m.memo_id for m in memos]
     location_ids = [m.location_id for m in memos if m.location_id]
@@ -235,7 +297,12 @@ def create_insight_for_user(user_id: int, db: Session):
     } for m in memos]
 
     payload = {"insightId": insight.insight_id, "userId": user_id, "logs": logs}
-    _publish(INSIGHT_REQ_QUEUE_URL, payload)
+    try:
+        _publish(INSIGHT_REQ_QUEUE_URL, payload)
+    except Exception:
+        log.exception("[insight] publish failed user_id=%s insight_id=%s", user_id, insight.insight_id)
+        insight.status = model.InsightStatus.FAILED
+        db.commit()
     return {"insightId": insight.insight_id, "status": insight.status}
 
 
@@ -249,14 +316,10 @@ def get_insight_status(user_id: int, db: Session = Depends(get_db), current_user
             detail="본인의 인사이트만 조회할 수 있습니다."
         )
 
-    now = datetime.now()
-    start = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
-    end   = (start + timedelta(days=6)).replace(hour=23, minute=59, second=59, microsecond=999999)
-
     insight = (
         db.query(model.InsightEntity)
         .filter(model.InsightEntity.user_id == user_id)
-        .order_by(model.InsightEntity.createdAt.desc())
+        .order_by(model.InsightEntity.createdAt.desc(), model.InsightEntity.insight_id.desc())
         .first()
     )
     if not insight:
@@ -266,9 +329,12 @@ def get_insight_status(user_id: int, db: Session = Depends(get_db), current_user
             detail="인사이트가 없습니다."
         )
 
+    # 감정 분포도 인사이트 문장과 같은 주(생성 시점의 지난주)로 집계해야 화면이 일관된다
+    start, end = _insight_target_week(_naive_utc(insight.createdAt) or datetime.utcnow())
     memos = db.query(model.MemoEntity).filter(
         model.MemoEntity.user_id == user_id,
-        model.MemoEntity.createdAt.between(start, end)
+        model.MemoEntity.createdAt >= start,
+        model.MemoEntity.createdAt < end,
     ).all()
     memo_ids = [m.memo_id for m in memos]
 
@@ -402,7 +468,7 @@ def recommend_places(
         "top": top,
         "candidates": candidates,
         "context": context,
-        "debug": True
+        "debug": RECO_DEBUG,
     }
 
     # 1) 발행 전에 PENDING을 먼저 기록해 두어야 응답이 아주 빨리 와도 매칭할 수 있다

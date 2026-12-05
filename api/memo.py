@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from typing import List
 
-from core.deps import get_current_user
+from core.deps import get_current_user, get_optional_user
 from core.mq import emotion_status, request_emotion_analysis
 from exception.exception import ErrorCode, OperatedException
 from models import model
@@ -35,8 +35,12 @@ async def create_memo_api(
 
 
 @router.post("/delete/{memo_id}", response_model=APIResponse[int])
-def delete_memo_api(memo_id: int, db: Session = Depends(get_db)):
-    delete_memo(db, memo_id)
+def delete_memo_api(
+    memo_id: int,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    delete_memo(db, memo_id, current_user.user_id)
     return APIResponse(success=True, data=memo_id)
 
 
@@ -155,8 +159,16 @@ def get_scrapped_memos(
 def memo_info(
     memo_id: int,
     db: Session = Depends(get_db),
+    current_user=Depends(get_optional_user),
 ):
     memo = get_memo_detail(db, memo_id)
+    # 비공개 메모는 작성자만 조회 가능. 존재 여부도 드러내지 않도록 404로 응답
+    if not memo.is_public and (current_user is None or current_user.user_id != memo.user_id):
+        raise OperatedException(
+            status_code=404,
+            error_code=ErrorCode.MEMO_NOT_FOUND,
+            detail="메모를 찾을 수 없습니다."
+        )
     memo_schema = MemoSchema(
         memoId=memo.memo_id,
         title=memo.title,

@@ -1,7 +1,10 @@
+import logging
 from pathlib import PurePosixPath
 from fastapi import APIRouter, Query, HTTPException, Depends
 from botocore.exceptions import ClientError
 import boto3
+
+log = logging.getLogger("geomemo.s3")
 
 router = APIRouter()
 
@@ -34,7 +37,8 @@ async def generate_presigned_get_url(
         )
         return {"url": presigned_url, "file_name": file_name}
     except ClientError as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        log.exception("unhandled error")
+        raise HTTPException(status_code=500, detail="요청을 처리하는 중 오류가 발생했습니다.")
 
 @router.get("/generate-presigned-url")
 async def generate_presigned_url(
@@ -53,4 +57,5 @@ async def generate_presigned_url(
         )
         return {"url": presigned_url}
     except ClientError as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        log.exception("unhandled error")
+        raise HTTPException(status_code=500, detail="요청을 처리하는 중 오류가 발생했습니다.")

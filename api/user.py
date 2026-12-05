@@ -1,3 +1,4 @@
+import logging
 from fastapi import APIRouter, Depends, Query, HTTPException
 from core.deps import get_current_user
 
@@ -10,6 +11,8 @@ from sqlalchemy.orm import Session, aliased
 from sqlalchemy import case, literal
 from enum import Enum
 from api.routes.follow import follow_router  # ✅ follow 라우터 import
+
+log = logging.getLogger("geomemo.api.user")
 
 router = APIRouter(
     prefix="/api/user",
@@ -61,10 +64,11 @@ def update_profile_image(
             "error": None
         }
     except Exception as e:
+        log.exception("unhandled error")
         db.rollback()
         return {
             "success": False,
-            "error": str(e)
+            "error": "요청을 처리하는 중 오류가 발생했습니다."
         }
 
 @router.get("/search")
@@ -157,10 +161,11 @@ def search_users(
         }
 
     except Exception as e:
+        log.exception("unhandled error")
         return {
             "success": False,
             "data": None,
-            "error": str(e)
+            "error": "요청을 처리하는 중 오류가 발생했습니다."
         }
 
     
@@ -175,8 +180,9 @@ def update_privacy(
         db.commit()
         return {"success": True, "error": None}
     except Exception as e:
+        log.exception("unhandled error")
         db.rollback()
-        return {"success": False, "error": str(e)}
+        return {"success": False, "error": "요청을 처리하는 중 오류가 발생했습니다."}
     
 from schemas.user import ViewUpdateRequest
 
@@ -191,8 +197,9 @@ def update_view_settings(
         db.commit()
         return {"success": True, "error": None}
     except Exception as e:
+        log.exception("unhandled error")
         db.rollback()
-        return {"success": False, "error": str(e)}
+        return {"success": False, "error": "요청을 처리하는 중 오류가 발생했습니다."}
 
 @router.get("/{user_id}", response_model=UserProfileResponse)
 def read_user_details(user_id: int, db: Session = Depends(get_db)):

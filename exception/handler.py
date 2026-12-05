@@ -1,4 +1,6 @@
 # handler.py
+import logging
+
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -31,8 +33,15 @@ def set_error_handlers(app: FastAPI):
     # 그 외 요청을 처리하다가 서버에서 예상치 못한 예외가 발생한 경우
     @app.exception_handler(Exception)
     async def server_side_exception_handler(request: Request, exc: Exception):
-        # error response
+        # 내부 예외 내용(SQL, 경로, 접속 정보 등)은 응답에 싣지 않고 서버 로그로만 남긴다
+        logging.getLogger("geomemo.error").error(
+            "unhandled exception on %s %s", request.method, request.url.path, exc_info=exc
+        )
         return JSONResponse(
             status_code=500,
-            content={"code": ErrorCode.UNEXPECTED_ERROR.value, "reason": "UNEXPECTED_ERROR", "message": str(exc)}
+            content={
+                "code": ErrorCode.UNEXPECTED_ERROR.value,
+                "reason": "UNEXPECTED_ERROR",
+                "message": "요청을 처리하는 중 오류가 발생했습니다."
+            }
         )

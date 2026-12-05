@@ -1,3 +1,4 @@
+import logging
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.orm import Session
 from db.database import get_db
@@ -6,6 +7,8 @@ from core.deps import get_current_user
 from schemas.follow import FollowActionResponse, FollowListResponse, FollowUserSummary
 
 follow_router = APIRouter(tags=["follow"])  # ✅ prefix 제거
+
+log = logging.getLogger("geomemo.api.follow")
 
 @follow_router.post("/follow/{user_id}", response_model=FollowActionResponse)
 def follow_user(
@@ -46,8 +49,9 @@ def follow_user(
         db.commit()
         return FollowActionResponse(success=True, error=None)
     except Exception as e:
+        log.exception("unhandled error")
         db.rollback()
-        return FollowActionResponse(success=False, error=str(e))
+        return FollowActionResponse(success=False, error="요청을 처리하는 중 오류가 발생했습니다.")
 
 
 @follow_router.post("/unfollow/{user_id}", response_model=FollowActionResponse)
@@ -74,8 +78,9 @@ def unfollow_user(
         
         return FollowActionResponse(success=True, error=None)
     except Exception as e:
+        log.exception("unhandled error")
         db.rollback()
-        return FollowActionResponse(success=False, error=str(e))
+        return FollowActionResponse(success=False, error="요청을 처리하는 중 오류가 발생했습니다.")
 
 @follow_router.post("/accept/{user_id}", response_model=FollowActionResponse)
 def accept_follow_request(
@@ -102,8 +107,9 @@ def accept_follow_request(
         
         return FollowActionResponse(success=True, error=None)
     except Exception as e:
+        log.exception("unhandled error")
         db.rollback()
-        return FollowActionResponse(success=False, error=str(e))
+        return FollowActionResponse(success=False, error="요청을 처리하는 중 오류가 발생했습니다.")
 
 
 @follow_router.post("/decline/{user_id}", response_model=FollowActionResponse)
@@ -128,8 +134,9 @@ def decline_follow_request(
         db.commit()
         return FollowActionResponse(success=True, error=None)
     except Exception as e:
+        log.exception("unhandled error")
         db.rollback()
-        return FollowActionResponse(success=False, error=str(e))
+        return FollowActionResponse(success=False, error="요청을 처리하는 중 오류가 발생했습니다.")
 
 @follow_router.post("/defollow/{user_id}", response_model=FollowActionResponse)
 def defollow_user(
@@ -153,8 +160,9 @@ def defollow_user(
         
         return FollowActionResponse(success=True, error=None)
     except Exception as e:
+        log.exception("unhandled error")
         db.rollback()
-        return FollowActionResponse(success=False, error=str(e))
+        return FollowActionResponse(success=False, error="요청을 처리하는 중 오류가 발생했습니다.")
     
 @follow_router.get("/follows", response_model=FollowListResponse)
 def get_followings(
@@ -189,10 +197,11 @@ def get_followings(
             "error": None
         }
     except Exception as e:
+        log.exception("unhandled error")
         return {
             "success": False,
             "data": None,
-            "error": str(e)
+            "error": "요청을 처리하는 중 오류가 발생했습니다."
         }
 
 
@@ -229,8 +238,9 @@ def get_followers(
             "error": None
         }
     except Exception as e:
+        log.exception("unhandled error")
         return {
             "success": False,
             "data": None,
-            "error": str(e)
+            "error": "요청을 처리하는 중 오류가 발생했습니다."
         }

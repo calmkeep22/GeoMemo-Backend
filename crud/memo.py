@@ -1,3 +1,4 @@
+import logging
 from fastapi import  HTTPException
 from sqlalchemy.orm import Session
 from models import model
@@ -13,6 +14,8 @@ from schemas.memo import CreateMemoRequest, UpdateMemoRequest
 from sqlalchemy.exc import SQLAlchemyError
 from datetime import datetime
 from exception.exception import OperatedException, ErrorCode
+
+log = logging.getLogger("geomemo.crud.memo")
 
 def create_memo(
     db: Session,
@@ -77,27 +80,35 @@ def create_memo(
         return memo
 
     except SQLAlchemyError as e:
+        log.exception("unhandled error")
         db.rollback()
         raise OperatedException(
             status_code=500,
             error_code=ErrorCode.CONNECTION_ERROR,
-            detail=f"DB 오류 발생: {str(e)}"
+            detail="데이터베이스 처리 중 오류가 발생했습니다."
         )
     except Exception as e:
+        log.exception("unhandled error")
         db.rollback()
         raise OperatedException(
             status_code=500,
             error_code=ErrorCode.UNEXPECTED_ERROR,
-            detail=f"예상치 못한 오류 발생: {str(e)}"
+            detail="요청을 처리하는 중 오류가 발생했습니다."
         )
 
-def delete_memo(db: Session, memo_id: int) -> bool:
+def delete_memo(db: Session, memo_id: int, user_id: int) -> bool:
     memo = db.query(model.MemoEntity).filter(model.MemoEntity.memo_id == memo_id).first()
     if not memo:
         raise OperatedException(
             status_code=404,
             error_code=ErrorCode.MEMO_NOT_FOUND,
             detail="삭제할 메모가 없습니다."
+        )
+    if memo.user_id != user_id:
+        raise OperatedException(
+            status_code=403,
+            error_code=ErrorCode.DENIED_PERMISSION,
+            detail="해당 메모를 삭제할 권한이 없습니다."
         )
 
     location = db.query(model.LocationEntity).filter(model.LocationEntity.location_id == memo.location_id).first()
@@ -113,18 +124,20 @@ def delete_memo(db: Session, memo_id: int) -> bool:
         db.commit()
         return True
     except SQLAlchemyError as e:
+        log.exception("unhandled error")
         db.rollback()
         raise OperatedException(
             status_code=500,
             error_code=ErrorCode.CONNECTION_ERROR,
-            detail=f"DB 오류 발생: {str(e)}"
+            detail="데이터베이스 처리 중 오류가 발생했습니다."
         )
     except Exception as e:
+        log.exception("unhandled error")
         db.rollback()
         raise OperatedException(
             status_code=500,
             error_code=ErrorCode.UNEXPECTED_ERROR,
-            detail=f"예상치 못한 오류 발생: {str(e)}"
+            detail="요청을 처리하는 중 오류가 발생했습니다."
         )
 
 def update_memo_with_photos(
@@ -180,18 +193,20 @@ def update_memo_with_photos(
         return memo
 
     except SQLAlchemyError as e:
+        log.exception("unhandled error")
         db.rollback()
         raise OperatedException(
             status_code=500,
             error_code=ErrorCode.CONNECTION_ERROR,
-            detail=f"DB 오류 발생: {str(e)}"
+            detail="데이터베이스 처리 중 오류가 발생했습니다."
         )
     except Exception as e:
+        log.exception("unhandled error")
         db.rollback()
         raise OperatedException(
             status_code=500,
             error_code=ErrorCode.UNEXPECTED_ERROR,
-            detail=f"예상치 못한 오류 발생: {str(e)}"
+            detail="요청을 처리하는 중 오류가 발생했습니다."
         )
 
 def get_memo_detail(db: Session, memo_id: int) -> model.MemoEntity:
@@ -205,16 +220,18 @@ def get_memo_detail(db: Session, memo_id: int) -> model.MemoEntity:
     try:
         return memo
     except SQLAlchemyError as e:
+        log.exception("unhandled error")
         raise OperatedException(
             status_code=500,
             error_code=ErrorCode.CONNECTION_ERROR,
-            detail=f"DB 오류 발생: {str(e)}"
+            detail="데이터베이스 처리 중 오류가 발생했습니다."
         )
     except Exception as e:
+        log.exception("unhandled error")
         raise OperatedException(
             status_code=500,
             error_code=ErrorCode.UNEXPECTED_ERROR,
-            detail=f"예상치 못한 오류 발생: {str(e)}"
+            detail="요청을 처리하는 중 오류가 발생했습니다."
         )
 
 def get_memo(db: Session, user_id: int):
@@ -229,16 +246,18 @@ def get_memo(db: Session, user_id: int):
     try:
         return memos
     except SQLAlchemyError as e:
+        log.exception("unhandled error")
         raise OperatedException(
             status_code=500,
             error_code=ErrorCode.CONNECTION_ERROR,
-            detail=f"DB 오류 발생: {str(e)}"
+            detail="데이터베이스 처리 중 오류가 발생했습니다."
         )
     except Exception as e:
+        log.exception("unhandled error")
         raise OperatedException(
             status_code=500,
             error_code=ErrorCode.UNEXPECTED_ERROR,
-            detail=f"예상치 못한 오류 발생: {str(e)}"
+            detail="요청을 처리하는 중 오류가 발생했습니다."
         )
 
 def get_all_memo(
@@ -287,16 +306,18 @@ def get_all_memo(
         memos = query.all()
         return memos
     except SQLAlchemyError as e:
+        log.exception("unhandled error")
         raise OperatedException(
             status_code=500,
             error_code=ErrorCode.CONNECTION_ERROR,
-            detail=f"DB 오류 발생: {str(e)}"
+            detail="데이터베이스 처리 중 오류가 발생했습니다."
         )
     except Exception as e:
+        log.exception("unhandled error")
         raise OperatedException(
             status_code=500,
             error_code=ErrorCode.UNEXPECTED_ERROR,
-            detail=f"예상치 못한 오류: {str(e)}"
+            detail="요청을 처리하는 중 오류가 발생했습니다."
         )
 
 def scrap_memo(db: Session, user_id: int, memo_id: int):
@@ -331,18 +352,20 @@ def scrap_memo(db: Session, user_id: int, memo_id: int):
         db.refresh(memo_scrap)
         return memo_scrap
     except SQLAlchemyError as e:
+        log.exception("unhandled error")
         db.rollback()
         raise OperatedException(
             status_code=500,
             error_code=ErrorCode.CONNECTION_ERROR,
-            detail=f"DB 오류 발생: {str(e)}"
+            detail="데이터베이스 처리 중 오류가 발생했습니다."
         )
     except Exception as e:
+        log.exception("unhandled error")
         db.rollback()
         raise OperatedException(
             status_code=500,
             error_code=ErrorCode.UNEXPECTED_ERROR,
-            detail=f"예상치 못한 오류 발생: {str(e)}"
+            detail="요청을 처리하는 중 오류가 발생했습니다."
         )
 
 def unscrap_memo(db: Session, user_id: int, memo_id: int):
@@ -361,18 +384,20 @@ def unscrap_memo(db: Session, user_id: int, memo_id: int):
         db.commit()
         return True
     except SQLAlchemyError as e:
+        log.exception("unhandled error")
         db.rollback()
         raise OperatedException(
             status_code=500,
             error_code=ErrorCode.CONNECTION_ERROR,
-            detail=f"DB 오류 발생: {str(e)}"
+            detail="데이터베이스 처리 중 오류가 발생했습니다."
         )
     except Exception as e:
+        log.exception("unhandled error")
         db.rollback()
         raise OperatedException(
             status_code=500,
             error_code=ErrorCode.UNEXPECTED_ERROR,
-            detail=f"예상치 못한 오류 발생: {str(e)}"
+            detail="요청을 처리하는 중 오류가 발생했습니다."
         )
 
 def get_scrap_memo(db: Session, user_id: int):
@@ -390,14 +415,16 @@ def get_scrap_memo(db: Session, user_id: int):
     try:
         return memos
     except SQLAlchemyError as e:
+        log.exception("unhandled error")
         raise OperatedException(
             status_code=500,
             error_code=ErrorCode.CONNECTION_ERROR,
-            detail=f"DB 오류 발생: {str(e)}"
+            detail="데이터베이스 처리 중 오류가 발생했습니다."
         )
     except Exception as e:
+        log.exception("unhandled error")
         raise OperatedException(
             status_code=500,
             error_code=ErrorCode.UNEXPECTED_ERROR,
-            detail=f"예상치 못한 오류 발생: {str(e)}"
+            detail="요청을 처리하는 중 오류가 발생했습니다."
         )

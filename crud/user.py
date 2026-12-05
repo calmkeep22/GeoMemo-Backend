@@ -1,3 +1,4 @@
+import logging
 import re
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -8,6 +9,8 @@ from core.security import hash_password, verify_password
 from datetime import datetime
 from models import model
 from core.security import hash_password, verify_password  # verify_password 추가
+
+log = logging.getLogger("geomemo.crud.user")
 
 def get_user_by_email(db: Session, email: str) -> User | None:
     return db.query(User).filter(User.email == email).first()
@@ -69,11 +72,12 @@ def create_user(db: Session, user: UserCreate) -> User:
         db.commit()
         db.refresh(db_user)
     except Exception as e:
+        log.exception("unhandled error")
         db.rollback()
         raise OperatedException(
             status_code=500,
             error_code=ErrorCode.USR_999,
-            detail=f"서버 내부 오류: {str(e)}"
+            detail="요청을 처리하는 중 오류가 발생했습니다."
         )
 
     return db_user
