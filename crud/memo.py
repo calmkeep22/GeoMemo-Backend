@@ -14,8 +14,45 @@ from schemas.memo import CreateMemoRequest, UpdateMemoRequest
 from sqlalchemy.exc import SQLAlchemyError
 from datetime import datetime
 from exception.exception import OperatedException, ErrorCode
+from core.s3 import is_own_upload
 
 log = logging.getLogger("geomemo.crud.memo")
+
+
+def _invalid(detail: str) -> OperatedException:
+    return OperatedException(status_code=400, error_code=ErrorCode.INVALID_INPUT, detail=detail)
+
+
+def _max_len(entity, column: str) -> int:
+    return getattr(entity.__table__.c, column).type.length
+
+
+def _validate_memo_text(title: str):
+    if len(title) > _max_len(model.MemoEntity, "title"):
+        raise _invalid(f"제목은 {_max_len(model.MemoEntity, 'title')}자 이하여야 합니다.")
+
+
+def _validate_location(memo_create: CreateMemoRequest):
+    """컬럼 길이·좌표 범위를 넘는 값은 DB 오류(500) 전에 400으로 돌려준다."""
+    if not -90 <= memo_create.location_latitude <= 90 or not -180 <= memo_create.location_longitude <= 180:
+        raise _invalid("위도는 -90~90, 경도는 -180~180 범위여야 합니다.")
+    for field, column, label in (
+        ("location_name", "name", "장소명"),
+        ("location_address", "address", "주소"),
+        ("location_category", "category", "카테고리"),
+    ):
+        limit = _max_len(model.LocationEntity, column)
+        if len(getattr(memo_create, field)) > limit:
+            raise _invalid(f"{label}은(는) {limit}자 이하여야 합니다.")
+
+
+def _validate_photo_urls(user_id: int, urls):
+    limit = _max_len(model.PhotoEntity, "photo_url")
+    for url in urls:
+        if not is_own_upload(user_id, url):
+            raise _invalid("업로드한 이미지만 첨부할 수 있습니다.")
+        if len(url) > limit:
+            raise _invalid("사진 URL이 너무 깁니다.")
 
 def create_memo(
     db: Session,
@@ -41,6 +78,10 @@ def create_memo(
             error_code=ErrorCode.INVALID_INPUT,
             detail="위치 주소와 카테고리는 필수입니다."
         )
+    _validate_memo_text(memo_create.title)
+    _validate_location(memo_create)
+    photo_urls = [memo_create.file_url] if memo_create.file_url else []
+    _validate_photo_urls(user_id, photo_urls)
     try:
         # 위치 저장
         location = model.LocationEntity(
@@ -68,14 +109,10 @@ def create_memo(
         db.commit()
         db.refresh(memo)
 
-        # 사진 저장
-        photo = model.PhotoEntity(
-            photo_url=memo_create.file_url,
-            memo_id=memo.memo_id
-        )
-        db.add(photo)
+        # 사진 저장 (사진 없이 작성하면 file_url이 빈 문자열로 온다 → 빈 행을 만들지 않는다)
+        for url in photo_urls:
+            db.add(model.PhotoEntity(photo_url=url, memo_id=memo.memo_id))
         db.commit()
-        db.refresh(photo)
 
         return memo
 
@@ -162,6 +199,8 @@ def update_memo_with_photos(
             error_code=ErrorCode.DENIED_PERMISSION,
             detail="해당 메모를 수정할 권한이 없습니다."
         )
+    _validate_memo_text(memo_update.title)
+    _validate_photo_urls(user_id, memo_update.new_photo_urls)
     # 2️⃣ DB 작업만 try-except로 감싸기
     try:
         # 내용이 바뀌면 이전 감정 결과는 더 이상 유효하지 않으므로 같은 트랜잭션에서 삭제

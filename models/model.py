@@ -5,7 +5,7 @@ from sqlalchemy import (
     DateTime, ForeignKey, Double, Index
 )
 from sqlalchemy.orm import relationship
-from sqlalchemy.sql import func
+from sqlalchemy.sql import func, text
 from db.database import Base
 
 class InsightStatus(str, enum.Enum):
@@ -142,6 +142,8 @@ class EmailVerifyEntity(Base):
     user_id = Column(Integer, ForeignKey("UserEntity.user_id", ondelete="CASCADE"), nullable=False)
     verification_code = Column(Integer, nullable=True)
     is_verified = Column(Boolean, nullable=True)
+    # 코드 검증 시도 횟수. 기존 DB에는 db/migrations/002_email_verify_attempts.sql 로 추가한다
+    attempt_count = Column(Integer, nullable=False, default=0, server_default=text("0"))
     requested_at = Column(DateTime(timezone=True), server_default=func.now())
     verified_at = Column(DateTime(timezone=True), nullable=True)
 

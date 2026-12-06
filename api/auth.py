@@ -7,9 +7,10 @@ from schemas.token import Token
 from core.jwt import create_access_token
 from core.security import verify_password
 from models.model import UserEntity, EmailVerifyEntity
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from core.deps import get_current_user
-import random
+import hmac
+import secrets
 import smtplib
 from email.message import EmailMessage
 from core import settings
@@ -20,6 +21,21 @@ router = APIRouter(
     prefix="/api/auth",
     tags=["auth"]
 )
+
+# 이메일 인증 정책
+VERIFY_CODE_TTL = timedelta(hours=24)          # 메일에 안내한 유효기간과 같아야 한다
+VERIFY_MAX_ATTEMPTS = 5                        # 코드 1개당 검증 시도 횟수 (6자리 무차별 대입 방지)
+VERIFY_RESEND_COOLDOWN = timedelta(seconds=60) # 같은 계정으로 메일 재발송 최소 간격
+
+
+def _naive_utc(dt: datetime | None) -> datetime | None:
+    if dt is not None and dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def _latest_verify(db: Session, user_id: int) -> EmailVerifyEntity | None:
+    return db.query(EmailVerifyEntity)        .filter(EmailVerifyEntity.user_id == user_id)        .order_by(EmailVerifyEntity.requested_at.desc(), EmailVerifyEntity.verify_id.desc())        .first()
 
 # --- Gmail SMTP 발송 헬퍼 ---
 def send_email_gmail(to_email: str, subject: str, body: str):
@@ -73,15 +89,12 @@ def login(user_data: UserLogin, db: Session = Depends(get_db)):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
 
     # 최신 인증 상태 조회 (단일 레코드 정책 기준)
-    entry: EmailVerifyEntity | None = db.query(EmailVerifyEntity)\
-        .filter(EmailVerifyEntity.user_id == user_db.user_id)\
-        .order_by(EmailVerifyEntity.requested_at.desc())\
-        .first()
+    entry = _latest_verify(db, user_db.user_id)
 
-    # (1) 인증 엔트리가 없거나, 인증이 완료되지 않았다면 로그인 거부
-    if not entry or entry.is_verified is False:
+    # (1) 인증 엔트리가 없거나, 인증이 완료되지 않았다면 로그인 거부 (is_verified가 NULL인 행도 미인증으로 본다)
+    if not entry or not entry.is_verified:
         # (2) 미인증 상태이고, 최초(또는 최근) 요청 시점으로부터 24시간 경과 시 회원 삭제
-        if entry and entry.requested_at and (datetime.utcnow() - entry.requested_at) >= timedelta(hours=24):
+        if entry and entry.requested_at and (datetime.utcnow() - _naive_utc(entry.requested_at)) >= VERIFY_CODE_TTL:
             try:
                 # 관련 인증 레코드 삭제
                 db.query(EmailVerifyEntity).filter(EmailVerifyEntity.user_id == user_db.user_id).delete(synchronize_session=False)
@@ -121,28 +134,40 @@ def get_my_profile(current_user: UserEntity = Depends(get_current_user)):
         "view_settings": current_user.view_settings
     }
 
-# --- /send-mail 교체 ---
+# --- /send-mail ---
 @router.post("/send-mail")
 def send_mail(email: str, db: Session = Depends(get_db)):
     user = crud_user.get_user_by_email(db, email)
     if not user:
         raise HTTPException(status_code=404, detail="해당 이메일로 등록된 유저가 없습니다.")
 
-    # 6자리 숫자 코드 생성
-    code = random.randint(100000, 999999)
+    latest = _latest_verify(db, user.user_id)
+    # 인증이 끝난 계정의 기록을 미인증으로 바꾸면, 이메일만 아는 사람이 로그인을 막고
+    # 24시간 뒤 로그인 시도 때 계정이 삭제되게 만들 수 있다 → 인증된 계정은 재발송하지 않는다
+    if latest and latest.is_verified:
+        raise HTTPException(status_code=400, detail="이미 이메일 인증이 완료된 계정입니다.")
 
-    # 기존 인증 레코드 제거 (가장 단순한 정책)
-    db.query(EmailVerifyEntity).filter(EmailVerifyEntity.user_id == user.user_id).delete()
+    now = datetime.utcnow()
+    if latest and latest.requested_at and now - _naive_utc(latest.requested_at) < VERIFY_RESEND_COOLDOWN:
+        raise HTTPException(status_code=429, detail="인증 메일은 잠시 후 다시 요청해주세요.")
 
-    # 새 인증코드 저장
-    verify_entry = EmailVerifyEntity(
+    # 6자리 숫자 코드 (예측 가능한 random 대신 secrets 사용)
+    code = f"{secrets.randbelow(900000) + 100000}"
+
+    # 재발급 시 기존 미인증 코드는 무효화
+    db.query(EmailVerifyEntity).filter(
+        EmailVerifyEntity.user_id == user.user_id,
+        EmailVerifyEntity.is_verified.isnot(True),
+    ).delete(synchronize_session=False)
+
+    db.add(EmailVerifyEntity(
         user_id=user.user_id,
-        verification_code=code,
+        verification_code=int(code),
         is_verified=False,
-        requested_at=datetime.utcnow(),
-        verified_at=None
-    )
-    db.add(verify_entry)
+        attempt_count=0,
+        requested_at=now,
+        verified_at=None,
+    ))
     db.commit()
 
     # 실제 이메일 전송 (지메일 SMTP)
@@ -168,17 +193,37 @@ def check_mail(email: str, code: str, db: Session = Depends(get_db)):
     if not user:
         raise HTTPException(status_code=404, detail="해당 이메일로 등록된 유저가 없습니다.")
 
+    code = code.strip()
+    if len(code) != 6 or not code.isdigit():
+        raise HTTPException(status_code=400, detail="인증코드는 6자리 숫자입니다.")
+
     entry = db.query(EmailVerifyEntity).filter(
         EmailVerifyEntity.user_id == user.user_id,
-        EmailVerifyEntity.verification_code == int(code),
-        EmailVerifyEntity.is_verified == False
-    ).first()
-
+        EmailVerifyEntity.is_verified.isnot(True),
+    ).order_by(EmailVerifyEntity.requested_at.desc(), EmailVerifyEntity.verify_id.desc()).first()
     if not entry:
-        raise HTTPException(status_code=400, detail="인증코드가 일치하지 않거나 이미 인증되었습니다.")
+        raise HTTPException(status_code=400, detail="인증 요청이 없거나 이미 인증되었습니다.")
 
-    entry.is_verified = True
-    entry.verified_at = datetime.utcnow()
+    if entry.requested_at is None or datetime.utcnow() - _naive_utc(entry.requested_at) >= VERIFY_CODE_TTL:
+        raise HTTPException(status_code=400, detail="인증코드가 만료되었습니다. 인증코드를 다시 요청해주세요.")
+
+    # 시도 횟수를 먼저 원자적으로 차감한다. 동시에 여러 번 보내도 VERIFY_MAX_ATTEMPTS회를 넘지 못한다.
+    claimed = db.query(EmailVerifyEntity).filter(
+        EmailVerifyEntity.verify_id == entry.verify_id,
+        EmailVerifyEntity.attempt_count < VERIFY_MAX_ATTEMPTS,
+    ).update({EmailVerifyEntity.attempt_count: EmailVerifyEntity.attempt_count + 1}, synchronize_session=False)
+    db.commit()
+    if not claimed:
+        raise HTTPException(status_code=429, detail="인증 시도 횟수를 초과했습니다. 인증코드를 다시 요청해주세요.")
+
+    if not hmac.compare_digest(str(entry.verification_code), code):
+        raise HTTPException(status_code=400, detail="인증코드가 일치하지 않습니다.")
+
+    db.query(EmailVerifyEntity).filter(
+        EmailVerifyEntity.verify_id == entry.verify_id,
+        EmailVerifyEntity.is_verified.isnot(True),
+    ).update({EmailVerifyEntity.is_verified: True, EmailVerifyEntity.verified_at: datetime.utcnow()},
+             synchronize_session=False)
     db.commit()
 
     return {"message": "이메일 인증이 완료되었습니다", "email": email}
