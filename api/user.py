@@ -1,8 +1,10 @@
+import logging
 from fastapi import APIRouter, Depends, Query, HTTPException
 from core.deps import get_current_user
 
 from models.model import UserEntity, FollowEntity
 from schemas.user import DeleteUserResponse, NicknameUpdateRequest, NicknameUpdateResponse, PasswordUpdateRequest, PasswordUpdateResponse, UserProfileImageUpdate, PrivacyUpdateRequest, StandardResponse, UserProfileResponse
+from core.s3 import DEFAULT_PROFILE_IMAGE, is_own_upload
 from crud.user import delete_user, get_user_details, update_user_nickname, update_user_password
 
 from db.database import get_db
@@ -10,6 +12,8 @@ from sqlalchemy.orm import Session, aliased
 from sqlalchemy import case, literal
 from enum import Enum
 from api.routes.follow import follow_router  # ✅ follow 라우터 import
+
+log = logging.getLogger("geomemo.api.user")
 
 router = APIRouter(
     prefix="/api/user",
@@ -52,6 +56,8 @@ def update_profile_image(
     db: Session = Depends(get_db),
     current_user: UserEntity = Depends(get_current_user)
 ):
+    if payload.profile_image_url != DEFAULT_PROFILE_IMAGE and not is_own_upload(current_user.user_id, payload.profile_image_url):
+        return {"success": False, "error": "업로드한 이미지만 프로필 사진으로 설정할 수 있습니다."}
     try:
         current_user.profile_image_url = payload.profile_image_url
         db.commit()
@@ -61,10 +67,11 @@ def update_profile_image(
             "error": None
         }
     except Exception as e:
+        log.exception("unhandled error")
         db.rollback()
         return {
             "success": False,
-            "error": str(e)
+            "error": "요청을 처리하는 중 오류가 발생했습니다."
         }
 
 @router.get("/search")
@@ -157,10 +164,11 @@ def search_users(
         }
 
     except Exception as e:
+        log.exception("unhandled error")
         return {
             "success": False,
             "data": None,
-            "error": str(e)
+            "error": "요청을 처리하는 중 오류가 발생했습니다."
         }
 
     
@@ -175,8 +183,9 @@ def update_privacy(
         db.commit()
         return {"success": True, "error": None}
     except Exception as e:
+        log.exception("unhandled error")
         db.rollback()
-        return {"success": False, "error": str(e)}
+        return {"success": False, "error": "요청을 처리하는 중 오류가 발생했습니다."}
     
 from schemas.user import ViewUpdateRequest
 
@@ -191,8 +200,9 @@ def update_view_settings(
         db.commit()
         return {"success": True, "error": None}
     except Exception as e:
+        log.exception("unhandled error")
         db.rollback()
-        return {"success": False, "error": str(e)}
+        return {"success": False, "error": "요청을 처리하는 중 오류가 발생했습니다."}
 
 @router.get("/{user_id}", response_model=UserProfileResponse)
 def read_user_details(user_id: int, db: Session = Depends(get_db)):
@@ -217,7 +227,7 @@ def set_profile_image_default(
     current_user: UserEntity = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    current_user.profile_image_url = "default_image.jpg"
+    current_user.profile_image_url = DEFAULT_PROFILE_IMAGE
     db.add(current_user)   # 수정된 객체 세션에 반영
     db.commit()            # 트랜잭션 커밋
     db.refresh(current_user)  # 최신 값 다시 읽기 (옵션)

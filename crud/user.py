@@ -1,5 +1,7 @@
+import logging
 import re
-from sqlalchemy import func
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from exception.exception import ErrorCode, OperatedException
 from models.model import UserEntity as User
@@ -9,25 +11,44 @@ from datetime import datetime
 from models import model
 from core.security import hash_password, verify_password  # verify_password 추가
 
+log = logging.getLogger("geomemo.crud.user")
+
+# 컬럼 길이(UserEntity.nickname = VARCHAR(10))와 맞춘다. 더 길면 DB가 거부해 500이 났다
+NICKNAME_MAX_LEN = User.__table__.c.nickname.type.length
+
+
+def is_valid_password(password: str) -> bool:
+    """8자 이상, 문자+숫자 포함"""
+    return len(password) >= 8 and bool(re.search(r"[A-Za-z]", password)) and bool(re.search(r"\d", password))
+
+
+def nickname_error(nickname: str) -> str | None:
+    if not nickname or not nickname.strip():
+        return "닉네임을 입력해주세요."
+    if len(nickname) > NICKNAME_MAX_LEN:
+        return f"닉네임 길이가 너무 깁니다. (최대 {NICKNAME_MAX_LEN}자)"
+    return None
+
 def get_user_by_email(db: Session, email: str) -> User | None:
     return db.query(User).filter(User.email == email).first()
 
 def create_user(db: Session, user: UserCreate) -> User:
     
     # 3. 비밀번호 형식 체크 (예: 8자 이상, 숫자/문자 포함)
-    if len(user.password) < 8 or not re.search(r"[A-Za-z]", user.password) or not re.search(r"\d", user.password):
+    if not is_valid_password(user.password):
         raise OperatedException(
             status_code=400,
             error_code=ErrorCode.USR_003,
             detail="비밀번호 형식이 올바르지 않습니다. (최소 8자, 문자+숫자 포함)"
         )
 
-    # 4. 닉네임 길이 체크 (예: 최대 20자)
-    if len(user.nickname) > 20:
+    # 4. 닉네임 길이 체크
+    error = nickname_error(user.nickname)
+    if error:
         raise OperatedException(
             status_code=400,
             error_code=ErrorCode.USR_006,
-            detail="닉네임 길이가 너무 깁니다. (최대 20자)"
+            detail=error
         )
 
     # 5. 전화번호 형식 체크 (숫자만, 10~11자리)
@@ -69,11 +90,12 @@ def create_user(db: Session, user: UserCreate) -> User:
         db.commit()
         db.refresh(db_user)
     except Exception as e:
+        log.exception("unhandled error")
         db.rollback()
         raise OperatedException(
             status_code=500,
             error_code=ErrorCode.USR_999,
-            detail=f"서버 내부 오류: {str(e)}"
+            detail="요청을 처리하는 중 오류가 발생했습니다."
         )
 
     return db_user
@@ -105,18 +127,23 @@ def update_user_password(db, user_id: int, password: str, new_password: str):
             error="기존 비밀번호가 일치하지 않습니다."
         )
 
+    if not is_valid_password(new_password):
+        return PasswordUpdateResponse(
+            success=False,
+            data=None,
+            error="비밀번호 형식이 올바르지 않습니다. (최소 8자, 문자+숫자 포함)"
+        )
+
     # 새 비밀번호 저장
     user.password = hash_password(new_password)
     user.updatedAt = datetime.now()
     db.commit()
     db.refresh(user)
 
+    # 비밀번호 해시는 응답에 싣지 않는다 (오프라인 대입 공격 재료가 된다)
     return PasswordUpdateResponse(
         success=True,
-        data={
-            "password": user.password,
-            "updatedAt": user.updatedAt.isoformat()
-        },
+        data={"updatedAt": user.updatedAt.isoformat()},
         error=None
     )
 
@@ -126,9 +153,22 @@ def update_user_nickname(db: Session, user_id: int, new_nickname: str) -> Nickna
     if not user:
         return NicknameUpdateResponse(success=False, data=None, error="User not found")
 
+    error = nickname_error(new_nickname)
+    if error:
+        return NicknameUpdateResponse(success=False, data=None, error=error)
+
+    # 가입 때와 같은 중복 검사 (UNIQUE 제약은 마이그레이션 단계에서 추가)
+    taken = db.query(User.user_id).filter(User.nickname == new_nickname, User.user_id != user_id).first()
+    if taken:
+        return NicknameUpdateResponse(success=False, data=None, error="이미 존재하는 사용자명입니다.")
+
     user.nickname = new_nickname
     user.updatedAt = datetime.now()
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        return NicknameUpdateResponse(success=False, data=None, error="이미 존재하는 사용자명입니다.")
     db.refresh(user)
 
     return NicknameUpdateResponse(
@@ -144,7 +184,17 @@ def delete_user(user_id: int, db: Session) -> DeleteUserResponse:
     user = db.query(model.UserEntity).filter(model.UserEntity.user_id == user_id).first()
     if not user:
         return DeleteUserResponse(success=False, data=None, error="User not found")
-    
+
+    # 팔로우 행은 DB의 ON DELETE CASCADE로 지워지지만 남는 사용자들의 카운트는 그대로 남는다.
+    # 같은 트랜잭션에서 승인된 관계만큼 상대방 카운트를 내린다.
+    F = model.FollowEntity
+    i_follow = select(F.following_id).where(F.follower_id == user_id, F.is_approved == True)
+    follows_me = select(F.follower_id).where(F.following_id == user_id, F.is_approved == True)
+    db.query(User).filter(User.user_id.in_(i_follow)).update(
+        {User.follower_count: func.greatest(User.follower_count - 1, 0)}, synchronize_session=False)
+    db.query(User).filter(User.user_id.in_(follows_me)).update(
+        {User.following_count: func.greatest(User.following_count - 1, 0)}, synchronize_session=False)
+
     db.delete(user)
     db.commit()
 

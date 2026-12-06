@@ -1,17 +1,31 @@
+import logging
 from datetime import datetime
-from db.database import SessionLocal, get_db
+
+from db.database import SessionLocal
 from models.model import UserEntity
-from sqlalchemy.orm import Session
 from core.mq import create_insight_for_user
+
+log = logging.getLogger("geomemo.scheduler")
+
+
 def daily_job():
-    with SessionLocal() as db:  # ✅ 세션 자동 관리
-        users = db.query(UserEntity).all()  # 모든 사용자 조회
-
-        for user in users:
-            user_id = user.user_id
-            print(f"[{datetime.now().isoformat()}] User {user_id}: 작업 시작")
-
-            # 기존 API 내부 로직 그대로 함수로 호출
-            create_insight_for_user(user_id, db)
-
-            print(f"[{datetime.now().isoformat()}] User {user_id}: 작업 완료")
+    """매일 실행. 지난주 인사이트가 아직 없거나 실패한 사용자만 새로 요청한다.
+    (중복 방지는 create_insight_for_user가 담당 → 사실상 사용자당 주 1회)"""
+    now_utc = datetime.utcnow()
+    created = skipped = failed = 0
+    with SessionLocal() as db:
+        user_ids = [uid for (uid,) in db.query(UserEntity.user_id).all()]
+        for user_id in user_ids:
+            try:
+                result = create_insight_for_user(user_id, db, now_utc=now_utc)
+            except Exception:
+                # 한 사용자의 실패가 나머지 사용자 처리를 막지 않도록 한다
+                db.rollback()
+                failed += 1
+                log.exception("[insight] job failed user_id=%s", user_id)
+                continue
+            if result is None:
+                skipped += 1
+            else:
+                created += 1
+    log.info("[insight] daily_job done created=%s skipped=%s failed=%s", created, skipped, failed)

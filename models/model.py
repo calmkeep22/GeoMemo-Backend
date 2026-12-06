@@ -2,10 +2,10 @@ import enum
 from sqlalchemy import Enum
 from sqlalchemy import (
     Column, Integer, String, Float, Text, Boolean,
-    DateTime, ForeignKey, Double
+    DateTime, ForeignKey, Double, Index
 )
 from sqlalchemy.orm import relationship
-from sqlalchemy.sql import func
+from sqlalchemy.sql import func, text
 from db.database import Base
 
 class InsightStatus(str, enum.Enum):
@@ -65,6 +65,10 @@ class LocationEntity(Base):
 
     memos = relationship("MemoEntity", back_populates="location", cascade="all, delete-orphan", passive_deletes=True)
 
+    __table_args__ = (
+        Index("ix_location_lat_lng", "latitude", "longitude"),  # 추천 반경(위경도 박스) 검색
+    )
+
 
 class MemoScrapEntity(Base):
     __tablename__ = "MemoScrapEntity"
@@ -112,6 +116,12 @@ class MemoEntity(Base):
     memo_scraps = relationship("MemoScrapEntity", back_populates="memo", cascade="all, delete-orphan", passive_deletes=True)
     photos = relationship("PhotoEntity", back_populates="memo", cascade="all, delete-orphan", passive_deletes=True)
 
+    # 기존 DB에는 db/migrations/001_query_indexes.sql 로 적용한다
+    __table_args__ = (
+        Index("ix_memo_user_created", "user_id", "createdAt"),        # 최근 메모, 주간 인사이트 집계
+        Index("ix_memo_location_public", "location_id", "is_public"),  # 추천 후보·장소 감정 집계
+    )
+
 
 class PhotoEntity(Base):
     __tablename__ = "PhotoEntity"
@@ -132,6 +142,8 @@ class EmailVerifyEntity(Base):
     user_id = Column(Integer, ForeignKey("UserEntity.user_id", ondelete="CASCADE"), nullable=False)
     verification_code = Column(Integer, nullable=True)
     is_verified = Column(Boolean, nullable=True)
+    # 코드 검증 시도 횟수. 기존 DB에는 db/migrations/002_email_verify_attempts.sql 로 추가한다
+    attempt_count = Column(Integer, nullable=False, default=0, server_default=text("0"))
     requested_at = Column(DateTime(timezone=True), server_default=func.now())
     verified_at = Column(DateTime(timezone=True), nullable=True)
 
