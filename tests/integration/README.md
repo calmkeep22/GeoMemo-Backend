@@ -8,6 +8,7 @@ MySQL / Redis / ElasticMQ(SQS 호환) 위에서 흐름 전체를 검증한다.
 |---|---|
 | `test_auth_permissions.py` | 메일 인증 전 로그인 차단, 비공개 메모·감정·인사이트·추천 결과의 소유자 검사, presigned URL 인증 |
 | `test_mq_flows.py` | 메모 → 감정 분석 → 상태 API, 중복 메시지 멱등성, requestId 로 추천 폴링, 주간 인사이트 생성·중복 방지, 워커 다운 + 메시지 유실 시 relay 재발행, poison message → DLQ |
+| `test_entity_fixes.py` | 인증된 계정 재발송 차단·인증 시도 제한·만료, 팔로우 카운트(승인 대기·거절·동시 요청·회원 삭제), 업로드 키 서버 지정·비공개 사진 presigned GET 권한, 닉네임·비밀번호·장소 입력값 검증 |
 | `test_reco_signals.py` | 추천 요청 컨텍스트가 AI 추천기 계약(posRatio, followedPositiveCount)과 맞는지, 데이터가 늘어도 쿼리 수가 일정한지 |
 
 ## 실행

@@ -4,6 +4,7 @@ from core.deps import get_current_user
 
 from models.model import UserEntity, FollowEntity
 from schemas.user import DeleteUserResponse, NicknameUpdateRequest, NicknameUpdateResponse, PasswordUpdateRequest, PasswordUpdateResponse, UserProfileImageUpdate, PrivacyUpdateRequest, StandardResponse, UserProfileResponse
+from core.s3 import DEFAULT_PROFILE_IMAGE, is_own_upload
 from crud.user import delete_user, get_user_details, update_user_nickname, update_user_password
 
 from db.database import get_db
@@ -55,6 +56,8 @@ def update_profile_image(
     db: Session = Depends(get_db),
     current_user: UserEntity = Depends(get_current_user)
 ):
+    if payload.profile_image_url != DEFAULT_PROFILE_IMAGE and not is_own_upload(current_user.user_id, payload.profile_image_url):
+        return {"success": False, "error": "업로드한 이미지만 프로필 사진으로 설정할 수 있습니다."}
     try:
         current_user.profile_image_url = payload.profile_image_url
         db.commit()
@@ -224,7 +227,7 @@ def set_profile_image_default(
     current_user: UserEntity = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    current_user.profile_image_url = "default_image.jpg"
+    current_user.profile_image_url = DEFAULT_PROFILE_IMAGE
     db.add(current_user)   # 수정된 객체 세션에 반영
     db.commit()            # 트랜잭션 커밋
     db.refresh(current_user)  # 최신 값 다시 읽기 (옵션)
