@@ -1,12 +1,14 @@
-from core.settings import SECRET_KEY, ALGORITHM
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+
 from jose import JWTError, jwt
 
-ACCESS_TOKEN_EXPIRE_MINUTES = 60  # 1시간 유효
+from core.settings import ACCESS_TOKEN_EXPIRE_MINUTES, ALGORITHM, SECRET_KEY
+
 
 def create_access_token(data: dict, expires_delta: timedelta = None):
     to_encode = data.copy()
-    expire = datetime.utcnow() + (expires_delta or timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
+    # 만료 시간은 settings(ACCESS_TOKEN_EXPIRE_MINUTES 환경변수)를 따른다. 기존에는 60분이 고정돼 설정이 무시됐다
+    expire = datetime.now(timezone.utc) + (expires_delta or timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
     to_encode.update({"exp": expire})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
 

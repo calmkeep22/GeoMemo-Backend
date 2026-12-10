@@ -1,7 +1,9 @@
 # exception.py
-from enum import Enum
+from enum import Enum, unique
 from fastapi import HTTPException
 
+# 값이 겹치면 Enum이 조용히 별칭으로 만들어 reason이 엉뚱하게 나간다 → import 시점에 막는다
+@unique
 class ErrorCode(Enum):
     # Bad Request
     INVALID_INPUT = 1100 # 필수 입력값 누락 (username, password 등), 유효하지 않은 이메일 형식
@@ -28,7 +30,7 @@ class ErrorCode(Enum):
     # Not Found
     SCRAP_NOT_FOUND = 4001
     MEMO_NOT_FOUND = 4002
-    LOCATION_NOT_FOUND = 4003
+    LOCATION_NOT_FOUND = 4009  # 4003은 USR_003과 겹쳐 reason이 USR_003으로 나갔다
     UPDATE_MEMO_NOT_FOUND = 4004
     INSIGHT_NOT_FOUND = 4005
     RECOMMENDATION_NOT_FOUND = 4008  # 4006/4007은 USR_006/USR_007과 값이 겹쳐 Enum alias가 됨

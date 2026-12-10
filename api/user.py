@@ -84,24 +84,25 @@ def search_users(
     current_user: UserEntity = Depends(get_current_user)  # ✅ JWT 인증 필요(나 기준)
 ):
     try:
-        # 1) 기본 검색 집합: 본인 제외 + closed 제외
-        base_q = db.query(UserEntity).filter(
-            UserEntity.user_id != current_user.user_id,
-            UserEntity.privacy_settings != 'closed',
-        )
-
-        # 2) 키워드 필터(부분일치). 대소문자 무시 원하면 ilike로 교체 가능
+        # 검색 조건: 본인·비공개(closed) 제외 + 키워드
+        #  - 닉네임: 부분일치. 키워드의 %, _ 는 글자 그대로 찾는다 (기존: "%" 한 글자로 전원이 나왔다)
+        #  - 이메일: 전체 일치만. 부분일치를 허용하면 "@" 같은 검색으로 다른 사용자 이메일을 모을 수 있다
         if type == SearchType.nickname:
-            base_q = base_q.filter(UserEntity.nickname.like(f"%{keyword}%"))
+            keyword_filter = UserEntity.nickname.contains(keyword, autoescape=True)
         elif type == SearchType.email:
-            base_q = base_q.filter(UserEntity.email.like(f"%{keyword}%"))
+            keyword_filter = UserEntity.email == keyword.strip()
         else:
             raise HTTPException(status_code=400, detail="invalid search type")
+        filters = (
+            UserEntity.user_id != current_user.user_id,
+            UserEntity.privacy_settings != 'closed',
+            keyword_filter,
+        )
 
         # 페이지네이션 total
-        total = base_q.count()
+        total = db.query(UserEntity).filter(*filters).count()
 
-        # 3) 나→상대 팔로우 상태 조인 (LEFT JOIN)
+        # 나→상대 팔로우 상태 조인 (LEFT JOIN)
         F = aliased(FollowEntity)
         q = (
             db.query(
@@ -126,15 +127,8 @@ def search_users(
                 (F.follower_id == current_user.user_id) &
                 (F.following_id == UserEntity.user_id)
             )
-            .filter(UserEntity.user_id != current_user.user_id)
-            .filter(UserEntity.privacy_settings != 'closed')
+            .filter(*filters)
         )
-
-        # 키워드 동일 적용
-        if type == SearchType.nickname:
-            q = q.filter(UserEntity.nickname.like(f"%{keyword}%"))
-        else:
-            q = q.filter(UserEntity.email.like(f"%{keyword}%"))
 
         rows = (
             q.order_by(UserEntity.nickname.asc(), UserEntity.user_id.asc())

@@ -82,8 +82,9 @@ def create_memo(
     _validate_location(memo_create)
     photo_urls = [memo_create.file_url] if memo_create.file_url else []
     _validate_photo_urls(user_id, photo_urls)
+    # 위치·메모·사진을 한 트랜잭션으로 저장한다. 중간에 실패하면 전부 롤백되어
+    # 메모 없는 위치나 사진이 빠진 메모가 남지 않는다. (flush로 PK만 먼저 받는다)
     try:
-        # 위치 저장
         location = model.LocationEntity(
             name=memo_create.location_name,
             latitude=round(memo_create.location_latitude, 7),
@@ -92,10 +93,8 @@ def create_memo(
             category=memo_create.location_category
         )
         db.add(location)
-        db.commit()
-        db.refresh(location)
+        db.flush()
 
-        # 메모 저장
         memo = model.MemoEntity(
             content=memo_create.content,
             title=memo_create.title,
@@ -106,13 +105,13 @@ def create_memo(
             updatedAt=datetime.utcnow()
         )
         db.add(memo)
-        db.commit()
-        db.refresh(memo)
+        db.flush()
 
         # 사진 저장 (사진 없이 작성하면 file_url이 빈 문자열로 온다 → 빈 행을 만들지 않는다)
         for url in photo_urls:
             db.add(model.PhotoEntity(photo_url=url, memo_id=memo.memo_id))
         db.commit()
+        db.refresh(memo)
 
         return memo
 
@@ -274,30 +273,8 @@ def get_memo_detail(db: Session, memo_id: int) -> model.MemoEntity:
         )
 
 def get_memo(db: Session, user_id: int):
-    memos = db.query(model.MemoEntity).filter(model.MemoEntity.user_id == user_id).all()
-    if not memos:
-        raise OperatedException(
-            status_code=404,
-            error_code=ErrorCode.MEMO_NOT_FOUND,
-            detail="해당 사용자의 메모를 찾을 수 없습니다."
-        )
-
-    try:
-        return memos
-    except SQLAlchemyError as e:
-        log.exception("unhandled error")
-        raise OperatedException(
-            status_code=500,
-            error_code=ErrorCode.CONNECTION_ERROR,
-            detail="데이터베이스 처리 중 오류가 발생했습니다."
-        )
-    except Exception as e:
-        log.exception("unhandled error")
-        raise OperatedException(
-            status_code=500,
-            error_code=ErrorCode.UNEXPECTED_ERROR,
-            detail="요청을 처리하는 중 오류가 발생했습니다."
-        )
+    # 메모가 없으면 빈 목록. "없음"은 오류가 아니다 (기존: 404)
+    return db.query(model.MemoEntity).filter(model.MemoEntity.user_id == user_id).all()
 
 def get_all_memo(
     db: Session,
@@ -323,8 +300,10 @@ def get_all_memo(
             model.MemoEntity.user_id != user_id
         )
     elif view_setting == "follows":
+        # 승인 대기 중인 요청은 아직 팔로우가 아니다
         following_ids = db.query(model.FollowEntity.following_id)\
-            .filter(model.FollowEntity.follower_id == user_id)\
+            .filter(model.FollowEntity.follower_id == user_id,
+                    model.FollowEntity.is_approved == True)\
             .subquery()
         query = query.filter(
             model.MemoEntity.user_id.in_(following_ids),
@@ -440,30 +419,8 @@ def unscrap_memo(db: Session, user_id: int, memo_id: int):
         )
 
 def get_scrap_memo(db: Session, user_id: int):
-    memos = db.query(model.MemoEntity).join(model.MemoScrapEntity).filter(
+    # 스크랩이 없으면 빈 목록 (기존: 404)
+    return db.query(model.MemoEntity).join(model.MemoScrapEntity).filter(
         model.MemoScrapEntity.user_id == user_id,
         model.MemoEntity.is_public == True
     ).all()
-
-    if not memos:
-        raise OperatedException(
-            status_code=404,
-            error_code=ErrorCode.MEMO_NOT_FOUND,
-            detail="스크랩한 메모가 없습니다."
-        )
-    try:
-        return memos
-    except SQLAlchemyError as e:
-        log.exception("unhandled error")
-        raise OperatedException(
-            status_code=500,
-            error_code=ErrorCode.CONNECTION_ERROR,
-            detail="데이터베이스 처리 중 오류가 발생했습니다."
-        )
-    except Exception as e:
-        log.exception("unhandled error")
-        raise OperatedException(
-            status_code=500,
-            error_code=ErrorCode.UNEXPECTED_ERROR,
-            detail="요청을 처리하는 중 오류가 발생했습니다."
-        )

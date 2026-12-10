@@ -17,8 +17,11 @@ from db.database import get_db
 
 router = APIRouter(prefix="/api/memo", tags=["Memo"])
 
+# DB·SQS 호출이 모두 동기라 엔드포인트는 def로 둔다. async def 안에서 부르면
+# 호출이 끝날 때까지 이벤트 루프 전체가 멈춘다 (def는 스레드풀에서 실행된다).
+
 @router.post("/", response_model=APIResponse[int])
-async def create_memo_api(
+def create_memo_api(
     memo_create: CreateMemoRequest,
     db: Session = Depends(get_db),
     current_user=Depends(get_current_user),
@@ -45,7 +48,7 @@ def delete_memo_api(
 
 
 @router.post("/update/{memo_id}", response_model = APIResponse[int])
-async def update_memo_api(
+def update_memo_api(
     memo_update: UpdateMemoRequest,
     memo_id: int,
     db: Session = Depends(get_db),

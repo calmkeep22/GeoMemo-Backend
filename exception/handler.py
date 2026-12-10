@@ -22,14 +22,18 @@ def set_error_handlers(app: FastAPI):
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(request: Request, exc: RequestValidationError):
+        # 요청 본문과 오류별 입력값(input)은 돌려주지 않는다. 회원가입·비밀번호 변경이 실패하면
+        # 비밀번호가 응답에 그대로 실려 나갔다. 어느 필드가 왜 틀렸는지(loc, msg, type)만 준다.
+        errors = [{k: e[k] for k in ("loc", "msg", "type") if k in e} for e in exc.errors()]
         return JSONResponse(
-        status_code=422,
-        content={
-            "code": ErrorCode.INVALID_INPUT.value,
-            "detail": exc.errors(),
-            "body": exc.body
-        },
-    )
+            status_code=422,
+            content={
+                "code": ErrorCode.INVALID_INPUT.value,
+                "reason": ErrorCode.INVALID_INPUT.name,
+                "message": "요청 값이 올바르지 않습니다.",
+                "detail": errors,
+            },
+        )
     # 그 외 요청을 처리하다가 서버에서 예상치 못한 예외가 발생한 경우
     @app.exception_handler(Exception)
     async def server_side_exception_handler(request: Request, exc: Exception):

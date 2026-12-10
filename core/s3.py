@@ -108,7 +108,7 @@ def generate_presigned_get_url(
         raise HTTPException(status_code=500, detail="요청을 처리하는 중 오류가 발생했습니다.")
 
 @router.get("/generate-presigned-url")
-async def generate_presigned_url(
+def generate_presigned_url(
     file_name: str = Query(..., description="원본 파일명 (기록용. 실제 저장 키는 서버가 정한다)"),
     file_type: str = Query(..., description="파일의 Content-Type"),
     current_user=Depends(get_current_user),  # 로그인한 사용자만 업로드 URL 발급
